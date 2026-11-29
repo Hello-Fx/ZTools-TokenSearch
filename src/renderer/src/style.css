@@ -35,7 +35,7 @@ body::-webkit-scrollbar {
 
 /* macOS 下使用透明背景 */
 .os-mac:root {
-  --bg-color: #f4f4f4ab;
+  --bg-color: var(--mac-window-background-light, #f4f4f45c);
 }
 
 /* Windows 下默认使用普通背景色 */
@@ -69,6 +69,11 @@ body::-webkit-scrollbar {
   --bg-color: #f4f4f4;
   --card-bg: white;
   --control-bg: white;
+}
+
+/* 搜索页参照 uTools 8.0.2 直接在 body 上叠色，不另外创建伪元素图层。 */
+.os-windows[data-material='acrylic'] body {
+  background-color: rgba(245, 245, 247, 0.72);
 }
 
 /* 主题色定义 - 亮色模式 */
@@ -113,7 +118,7 @@ body::-webkit-scrollbar {
 
   /* macOS 暗色模式下使用透明背景 */
   .os-mac:root {
-    --bg-color: #303133ab;
+    --bg-color: var(--mac-window-background-dark, #3031335c);
   }
 
   /* Windows 暗色模式下默认使用普通背景色 */
@@ -147,6 +152,10 @@ body::-webkit-scrollbar {
     --bg-color: #303133;
     --card-bg: #3a3a3c;
     --control-bg: #48484a;
+  }
+
+  .os-windows[data-material='acrylic'] body {
+    background-color: rgba(22, 22, 22, 0.72);
   }
 
   /* 主题色定义 - 暗色模式 */

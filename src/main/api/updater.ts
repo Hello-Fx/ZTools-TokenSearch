@@ -6,7 +6,8 @@ import createPlatformUpdater from '@platform-updater'
 import type { PlatformUpdateInfo, PlatformUpdaterService } from './platformUpdater/types'
 import databaseAPI from './shared/database.js'
 import windowManager from '../managers/windowManager'
-import { applyWindowMaterial, getDefaultWindowMaterial } from '../utils/windowUtils.js'
+import { getWindowsWindowOptions } from '../utils/windowUtils.js'
+import { recordElectronWindowMaterial } from '../utils/windowMaterial'
 import { isInAppUpdateSource } from '../../shared/updateSource'
 import { fetchLatestServerUpdate, resolvePlatformUpdateInfo } from './serverUpdateCatalog'
 
@@ -345,16 +346,6 @@ export class UpdaterAPI extends MainWindowClient {
     return { success: true }
   }
 
-  private applyMaterialToUpdateWindow(win: BrowserWindow): void {
-    try {
-      const settings = databaseAPI.dbGet('settings-general')
-      const material = settings?.windowMaterial || getDefaultWindowMaterial()
-      applyWindowMaterial(win, material)
-    } catch (error) {
-      console.error('[Updater] 应用窗口材质失败:', error)
-    }
-  }
-
   /**
    * 使用系统默认浏览器打开更新日志中的 HTTP(S) 链接。
    * @param url 更新日志请求打开的链接。
@@ -431,10 +422,12 @@ export class UpdaterAPI extends MainWindowClient {
       windowConfig.transparent = true
       windowConfig.vibrancy = 'fullscreen-ui'
     } else if (process.platform === 'win32') {
-      windowConfig.backgroundColor = '#00000000'
+      // 更新窗口继续使用 Electron 的 Windows 背景材质。
+      Object.assign(windowConfig, getWindowsWindowOptions())
     }
 
     this.updateWindow = new BrowserWindow(windowConfig)
+    recordElectronWindowMaterial(this.updateWindow, windowConfig.backgroundMaterial)
     this.registerExternalLinkInterceptor(this.updateWindow.webContents)
     if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
       void this.updateWindow.loadURL(`${process.env['ELECTRON_RENDERER_URL']}/updater.html`)
@@ -442,7 +435,6 @@ export class UpdaterAPI extends MainWindowClient {
       void this.updateWindow.loadFile(getRendererPath('updater.html'))
     }
 
-    if (process.platform === 'win32') this.applyMaterialToUpdateWindow(this.updateWindow)
     this.updateWindow.once('ready-to-show', () => this.updateWindow?.show())
     this.updateWindow.on('closed', () => {
       this.updateWindow = null

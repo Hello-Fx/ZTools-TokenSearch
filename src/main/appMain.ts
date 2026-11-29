@@ -1,5 +1,5 @@
 import { platform } from '@electron-toolkit/utils'
-import { app, BrowserWindow, session, webContents } from 'electron'
+import { app, BrowserWindow, ipcMain, session, webContents } from 'electron'
 import log from 'electron-log'
 import path from 'path'
 import lmdbInstance, { storageManager } from './core/lmdb/lmdbInstance'
@@ -24,9 +24,12 @@ import mcpServer from './core/mcpServer'
 import { registerIconProtocolForSession, registerIconScheme } from './core/iconProtocol'
 import { getLogsPath } from './core/appData/appDataPaths'
 import { loadInternalPlugins } from './core/internalPluginLoader'
+import { useAppKitWindowCornerMask } from './core/native'
 import pluginManager from './managers/pluginManager'
 import windowManager from './managers/windowManager'
 import superPanelManager from './core/superPanelManager'
+import { disableWindowHardwareAcceleration } from './utils/windowMaterial'
+import { normalizeMacWindowBackground, type MacWindowBackground } from '@shared/macWindowBackground'
 
 const isE2ETest = process.env.ZTOOLS_E2E === '1'
 
@@ -34,9 +37,66 @@ const isE2ETest = process.env.ZTOOLS_E2E === '1'
 let pendingZpxFile: string | null = null
 let applicationInitialized = false
 
+/**
+ * 读取宿主窗口使用的 macOS 背景叠加色。
+ * @returns 当前设备的浅色和深色背景配置
+ */
+function readMacWindowBackground(): MacWindowBackground {
+  return normalizeMacWindowBackground(api.dbGet('settings-general')?.macWindowBackground)
+}
+
+/**
+ * 将 macOS 背景叠加色发送给当前打开的宿主窗口。
+ * @param background 当前需要显示的两套主题色值
+ * @returns 无返回值
+ */
+function broadcastMacWindowBackground(background: MacWindowBackground): void {
+  // 宿主窗口共用默认会话，插件页面的背景由插件自身控制。
+  for (const window of BrowserWindow.getAllWindows()) {
+    const contents = window.webContents
+    if (!contents.isDestroyed() && contents.session === session.defaultSession) {
+      contents.send('update-mac-window-background', background)
+    }
+  }
+}
+
+/**
+ * 预览、保存或取消预览指定主题的 macOS 背景叠加色。
+ * @param mode 要更新的主题
+ * @param color 新 RGBA 色值，传入 null 时恢复已保存的背景
+ * @param preview 是否仅更新窗口预览
+ * @returns 无返回值
+ * @throws 保存设备设置失败时抛出错误
+ */
+export function updateMacWindowBackground(
+  mode: keyof MacWindowBackground,
+  color: string | null,
+  preview: boolean
+): void {
+  if (!platform.isMacOS || (mode !== 'light' && mode !== 'dark')) return
+
+  // 每次以设备配置为基准，只更新当前主题，保留另一主题及其他设置。
+  const settings = api.dbGet('settings-general') ?? {}
+  const saved = normalizeMacWindowBackground(settings.macWindowBackground)
+  const background =
+    color === null ? saved : normalizeMacWindowBackground({ ...saved, [mode]: color })
+  if (preview || color === null) {
+    broadcastMacWindowBackground(background)
+    return
+  }
+
+  // 只在编辑完成时持久化，由设备变更监听通知窗口。
+  const result = api.dbPut('settings-general', { ...settings, macWindowBackground: background })
+  if (!result?.ok) {
+    broadcastMacWindowBackground(saved)
+    throw new Error(result?.message || result?.error || '窗口背景色保存失败')
+  }
+}
+
 // macOS 在 ready 事件前隐藏 Dock 图标，避免应用启动期间短暂显示。
 if (platform.isMacOS) {
   app.dock?.hide()
+  ipcMain.handle('get-mac-window-background', readMacWindowBackground)
 }
 
 app.on('second-instance', (_event, argv) => {
@@ -77,11 +137,11 @@ app.on('open-file', (event, filePath) => {
 registerIconScheme()
 
 // ========== GPU 加速控制（必须在 app.ready 之前）==========
-// app.disableHardwareAcceleration() 只能在 app ready 之前生效，所以需要提前直接读数据库
+// 硬件加速开关只能在 app ready 之前应用，所以需要提前直接读数据库。
 try {
   const settingsDoc = lmdbInstance.get('ZTOOLS/settings-general')
   if (settingsDoc?.data?.disableGpuAcceleration === true) {
-    app.disableHardwareAcceleration()
+    disableWindowHardwareAcceleration()
     console.log('[Main] 已禁用 GPU 硬件加速（用户设置）')
   }
 } catch {
@@ -130,7 +190,14 @@ export function getCurrentShortcut(): string {
   return windowManager.getCurrentShortcut()
 }
 
+/**
+ * 在 Electron 就绪后初始化原生窗口、插件和应用服务。
+ * @returns 应用初始化完成后结束的 Promise。
+ */
 app.whenReady().then(async () => {
+  // 在权限提示和首次运行引导创建窗口前切换原生圆角实现。
+  useAppKitWindowCornerMask()
+
   // macOS 辅助功能权限检查和请求（如果未授权则弹窗提示）
   await ensureMacAccessibilityPermission()
 
@@ -159,6 +226,7 @@ app.whenReady().then(async () => {
       if (docId !== 'ZTOOLS/settings-general') return
       windowManager.scheduleMainWindowSleep()
       superPanelManager.refreshSleepSettings()
+      if (platform.isMacOS) broadcastMacWindowBackground(readMacWindowBackground())
     })
     pluginManager.init(
       () => windowManager.getMainWindow(),

@@ -2,6 +2,7 @@
 /// <reference types="@ztools-center/ztools-api-types" />
 
 import type { SearchWallpaperConfig } from '@shared/searchWallpaper'
+import type { MacWindowBackground } from '@shared/macWindowBackground'
 import type { MarketInstallRecord } from '@shared/marketInstallHistory'
 import type {
   AiProviderInput,
@@ -34,6 +35,7 @@ declare global {
     ztools: {
       // 获取拖放文件的路径（Electron webUtils）
       getPathForFile: (file: File) => string
+      onThemeChange: (callback: (theme: { windowMaterial: 'acrylic' | 'none' }) => void) => void
       hideMainWindow: (isRestorePreWindow?: boolean) => boolean | Promise<boolean>
 
       internal: {
@@ -374,13 +376,16 @@ declare global {
 
         // 窗口和设置
         setWindowOpacity: (opacity: number) => Promise<void>
+        updateMacWindowBackground: (
+          mode: keyof MacWindowBackground,
+          color: string | null,
+          preview: boolean
+        ) => Promise<void>
         setWindowDefaultHeight: (height: number) => Promise<void>
         setCompactMainWindowHeader: (
           enabled: boolean
         ) => Promise<{ success: boolean; error?: string }>
-        setWindowMaterial: (material: 'mica' | 'acrylic' | 'none') => Promise<{ success: boolean }>
-        getWindowMaterial: () => Promise<'mica' | 'acrylic' | 'none'>
-        onUpdateWindowMaterial: (callback: (material: 'mica' | 'acrylic' | 'none') => void) => void
+        getWindowMaterial: () => Promise<'acrylic' | 'none'>
         updateAcrylicOpacity: (lightOpacity: number, darkOpacity: number) => Promise<void>
         updateSearchWallpaper: (
           wallpaper: SearchWallpaperConfig | null

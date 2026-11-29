@@ -1,5 +1,6 @@
 import { MainWindowClient, type MainWindowSource } from '../../common/mainWindowClient'
 import { app, dialog, IpcMainInvokeEvent, ipcMain } from 'electron'
+import { updateMacWindowBackground } from '../../appMain.js'
 import type { PluginManager } from '../../managers/pluginManager'
 import windowManager from '../../managers/windowManager.js'
 import dndManager from '../../core/dndManager.js'
@@ -21,6 +22,8 @@ import { promises as fs } from 'fs'
 import settingsAPI from '../renderer/settings.js'
 import systemAPI from '../renderer/system.js'
 import windowAPI from '../renderer/window.js'
+import { getPluginHostWindow } from './pluginHostWindow'
+import { getHostWindowMaterial } from '../../utils/windowMaterial'
 import pluginToolsAPI from './tools'
 import databaseAPI from '../shared/database'
 import { analyzeImage } from '../shared/imageAnalysis'
@@ -32,6 +35,7 @@ import {
   type CommandAliasStore
 } from '@shared/commandShared'
 import { normalizeSearchWallpaperConfig, type SearchWallpaperConfig } from '@shared/searchWallpaper'
+import type { MacWindowBackground } from '@shared/macWindowBackground'
 import { registerInternalApiChannel } from '../../core/internalPlugins'
 import { getScheduledTaskService } from '../../core/scheduledTasks/runtime'
 import type { ScheduledTaskDraft } from '@shared/scheduledTasks'
@@ -840,6 +844,15 @@ export class InternalPluginAPI extends MainWindowClient {
       return await windowAPI.setWindowOpacity(opacity)
     })
 
+    this.handleInternal(
+      'internal:update-mac-window-background',
+      (event, mode: keyof MacWindowBackground, color: string | null, preview: boolean) => {
+        // 使用内置设置通道的现有鉴权，避免普通插件修改宿主外观。
+        this.requireApi(event, 'internal:update-mac-window-background')
+        updateMacWindowBackground(mode, color, preview)
+      }
+    )
+
     this.handleInternal('internal:set-window-default-height', async (event, height: number) => {
       this.requireApi(event, 'internal:set-window-default-height')
       return await settingsAPI.setWindowDefaultHeight(height)
@@ -878,17 +891,9 @@ export class InternalPluginAPI extends MainWindowClient {
       return await windowAPI.setTrayIconVisible(visible)
     })
 
-    this.handleInternal(
-      'internal:set-window-material',
-      async (event, material: 'mica' | 'acrylic' | 'none') => {
-        this.requireApi(event, 'internal:set-window-material')
-        return await windowAPI.setWindowMaterial(material)
-      }
-    )
-
-    this.handleInternal('internal:get-window-material', async (event) => {
+    this.handleInternal('internal:get-window-material', (event) => {
       this.requireApi(event, 'internal:get-window-material')
-      return await windowAPI.getWindowMaterial()
+      return getHostWindowMaterial(getPluginHostWindow(event.sender, this.mainWindow))
     })
 
     this.handleInternal('internal:set-launch-at-login', async (event, enabled: boolean) => {
