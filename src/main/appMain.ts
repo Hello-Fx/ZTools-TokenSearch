@@ -1,5 +1,5 @@
 import { platform } from '@electron-toolkit/utils'
-import { app, BrowserWindow, ipcMain, session, webContents } from 'electron'
+import { app, BrowserWindow, ipcMain, Menu, session, webContents } from 'electron'
 import log from 'electron-log'
 import path from 'path'
 import lmdbInstance, { storageManager } from './core/lmdb/lmdbInstance'
@@ -96,6 +96,24 @@ export function updateMacWindowBackground(
 if (platform.isMacOS) {
   app.dock?.hide()
   ipcMain.handle('get-mac-window-background', readMacWindowBackground)
+
+  /**
+   * 为宿主和插件页面启用退出期间的卸载处理。
+   * @param _event Electron 创建页面事件。
+   * @param contents 新建页面的 WebContents。
+   * @returns 无返回值。
+   */
+  app.on('web-contents-created', (_event, contents) => {
+    /**
+     * 在应用退出期间放行页面卸载，保留平常关闭或导航时的页面确认。
+     * @param event Electron 页面取消卸载事件。
+     * @returns 无返回值。
+     */
+    contents.on('will-prevent-unload', (event) => {
+      // 插件仍可在 beforeunload 中清理资源，但不能中止应用退出。
+      if (windowManager.getQuitting()) event.preventDefault()
+    })
+  })
 }
 
 app.on('second-instance', (_event, argv) => {
@@ -135,17 +153,20 @@ app.on('open-file', (event, filePath) => {
 // ========== 注册自定义协议为特权协议（必须在 app.ready 之前调用）==========
 registerIconScheme()
 
-// Windows 已在启动入口禁用硬件加速，其他平台继续在 app.ready 前读取用户设置。
-if (!platform.isWindows) {
-  try {
-    const settingsDoc = lmdbInstance.get('ZTOOLS/settings-general')
-    if (settingsDoc?.data?.disableGpuAcceleration === true) {
-      app.disableHardwareAcceleration()
-      console.log('[Main] 已禁用 GPU 硬件加速（用户设置）')
-    }
-  } catch {
-    // 读取失败时保留 Electron 的默认 GPU 行为。
-  }
+// 在 app.ready 前从设备设置读取 GPU 模式；读取失败时保留各平台默认策略。
+let disableGpuAcceleration = false
+try {
+  disableGpuAcceleration =
+    lmdbInstance.get('ZTOOLS/settings-general')?.data?.disableGpuAcceleration === true
+} catch (error) {
+  console.warn('[Main] 读取 GPU 加速设置失败:', error)
+}
+if (disableGpuAcceleration) {
+  app.disableHardwareAcceleration()
+  console.log('[Main] 已禁用 GPU 硬件加速（用户设置）')
+} else if (platform.isWindows) {
+  // 保留 WebGL 等硬件能力，只让 Chromium 走软件图层合成以兼容 Win11 原生 Accent。
+  app.commandLine.appendSwitch('disable-gpu-compositing')
 }
 
 // 配置 electron-log
@@ -197,6 +218,21 @@ export function getCurrentShortcut(): string {
 app.whenReady().then(async () => {
   // 在权限提示和首次运行引导创建窗口前切换原生圆角实现。
   useAppKitWindowCornerMask()
+
+  if (platform.isMacOS) {
+    // 保留原生退出菜单，将 ⌘Q 留给窗口和插件的快捷键处理。
+    const [appMenu, ...otherMenus] = Menu.getApplicationMenu()?.items ?? []
+    if (appMenu?.submenu) {
+      const submenu = Menu.buildFromTemplate(
+        appMenu.submenu.items.map((item) =>
+          item.role === 'quit' ? { role: 'quit', accelerator: '' } : item
+        )
+      )
+      Menu.setApplicationMenu(
+        Menu.buildFromTemplate([{ label: appMenu.label, submenu }, ...otherMenus])
+      )
+    }
+  }
 
   // macOS 辅助功能权限检查和请求（如果未授权则弹窗提示）
   await ensureMacAccessibilityPermission()
@@ -314,13 +350,24 @@ app.on('will-quit', () => {
   activityHeartbeatService.stop()
 })
 
+/**
+ * 处理应用退出请求，允许 macOS 在重启时执行常规退出清理。
+ * @param event Electron 退出事件。
+ * @returns 无返回值。
+ */
 app.on('before-quit', (event) => {
-  // 自动化关闭应用时不拦截退出流程，避免测试进程残留。
+  // 系统退出沿用 Electron 的窗口关闭流程，悬浮球需要先解除关闭拦截。
+  if (platform.isMacOS && !windowManager.getQuitting()) {
+    windowManager.setQuitting(true)
+    floatingBallManager.cleanup()
+    return
+  }
+
+  // 其余自动化退出由 Electron 关闭窗口。
   if (isE2ETest) return
 
-  // 检查是否是通过托盘菜单主动退出
   if (!windowManager.getQuitting()) {
-    // 不是主动退出（如 Command+Q），阻止退出
+    // 非 macOS 保留原有的快捷键退出拦截。
     event.preventDefault()
     console.log('[Main] 阻止了 Command+Q 退出，请使用托盘菜单退出')
     const hasActivePlugin = pluginManager.getCurrentPluginPath() !== null
@@ -331,13 +378,11 @@ app.on('before-quit', (event) => {
       windowManager.hideWindow(false)
     }
   } else {
-    // 主动退出时，同步销毁所有窗口
-    console.log('[Main] 开始同步销毁所有窗口...')
-
     // 先清理悬浮球窗口（避免 close 事件干扰）
     floatingBallManager.cleanup()
 
-    // 通过 Electron API 获取所有 webContents 并销毁（包括主窗口、分离窗口、插件视图）
+    // 显式退出和更新保留同步销毁窗口及插件视图的流程。
+    console.log('[Main] 开始同步销毁所有窗口...')
     const allContents = webContents.getAllWebContents()
     console.log('[Main] 找到', allContents.length, '个 webContents')
     for (const contents of allContents) {
@@ -345,7 +390,6 @@ app.on('before-quit', (event) => {
         ;(contents as any).destroy()
       }
     }
-
     console.log('[Main] 所有窗口同步销毁完成')
   }
 })
