@@ -137,8 +137,8 @@
       </button>
     </div>
 
-    <!-- Windows 窗口控制按钮 -->
-    <div v-if="platform === 'win32'" class="window-controls">
+    <!-- Windows / Linux 窗口控制按钮（macOS 使用系统交通灯） -->
+    <div v-if="platform !== 'darwin'" class="window-controls">
       <button class="window-btn minimize-btn" @click="minimize">
         <svg width="10" height="10" viewBox="0 0 10 10">
           <path d="M 0 5 L 10 5" stroke="currentColor" stroke-width="1" />
@@ -167,7 +167,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import PluginUpgradeIcon from '@renderer/assets/icons/plugin-upgrade.svg?component'
 import { normalizeConfigList } from '@shared/pluginSettings'
 import {
@@ -178,7 +178,7 @@ import AdaptiveIcon from '../common/AdaptiveIcon.vue'
 import { CommonKeyboardModifier, readModifiers } from '@renderer/utils/convertKeyboardEvent'
 import type { AiRequestStatus, AiRequestStatusChange } from '@shared/aiRequestStatus'
 
-const platform = ref<'darwin' | 'win32'>('darwin')
+const platform = ref<'darwin' | 'win32' | 'linux'>('darwin')
 const pluginName = ref('Plugin')
 const pluginId = ref('') // 插件的实际 name（用于数据库操作，与未分离状态保持一致）
 const pluginPath = ref('')
@@ -380,7 +380,10 @@ function applyPrimaryColor(): void {
   document.documentElement.style.setProperty('--primary-color', colorValue)
 }
 
-// 初始化
+/**
+ * 注册标题栏的 IPC 监听器并加载界面设置。
+ * @returns 设置加载结束后的 Promise。
+ */
 onMounted(async () => {
   // 仅监听当前独立标题栏发起的市场升级进度。
   cleanupPluginUpdateProgressListener = window.ztools.pluginUpdates.onProgress(
@@ -398,23 +401,9 @@ onMounted(async () => {
     document.documentElement.classList.add('os-windows')
   } else if (osPlatform.includes('mac') || userAgent.includes('mac')) {
     document.documentElement.classList.add('os-mac')
-  }
-
-  // 从数据库恢复标题栏布局和主题色。
-  try {
-    const settings = await window.ztools.dbGet('settings-general')
-    if (settings) {
-      compactWindowHeader.value = settings.compactMainWindowHeader === true
-      if (settings.primaryColor) {
-        primaryColor.value = settings.primaryColor
-      }
-      if (settings.customColor) {
-        customColor.value = settings.customColor
-      }
-      applyPrimaryColor()
-    }
-  } catch (error) {
-    console.error('加载标题栏配置失败:', error)
+  } else {
+    // Linux 没有系统窗口材质，用平台类切到实色标题栏，避免半透明色叠白底发灰。
+    document.documentElement.classList.add('os-linux')
   }
 
   // 初始化时获取当前窗口材质
@@ -508,14 +497,15 @@ onMounted(async () => {
   })
 
   // 监听聚焦子输入框
-  window.electron.ipcRenderer.on('focus-sub-input', () => {
-    console.log('聚焦搜索框')
-    // 聚焦搜索框
+  window.electron.ipcRenderer.on('focus-sub-input', async () => {
+    // 显示输入框与请求焦点可能连续到达，等 Vue 挂载输入框再聚焦。
+    await nextTick()
     searchInputRef.value?.focus()
   })
 
   // 监听选中子输入框内容
-  window.electron.ipcRenderer.on('select-sub-input', () => {
+  window.electron.ipcRenderer.on('select-sub-input', async () => {
+    await nextTick()
     searchInputRef.value?.focus()
     searchInputRef.value?.select()
   })
@@ -534,6 +524,23 @@ onMounted(async () => {
         aiRequestStatus.value = change.status
       }
     })
+  }
+
+  // 先注册 IPC 监听器，再读取设置，避免等待数据库时漏掉首次聚焦。
+  try {
+    const settings = await window.ztools.dbGet('settings-general')
+    if (settings) {
+      compactWindowHeader.value = settings.compactMainWindowHeader === true
+      if (settings.primaryColor) {
+        primaryColor.value = settings.primaryColor
+      }
+      if (settings.customColor) {
+        customColor.value = settings.customColor
+      }
+      applyPrimaryColor()
+    }
+  } catch (error) {
+    console.error('加载标题栏配置失败:', error)
   }
 })
 

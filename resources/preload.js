@@ -1,4 +1,6 @@
 const electron = require('electron')
+// 在 preload 上下文中解析模块，避免页面通过 contextBridge 取值时触发文件访问。
+const { ZBrowserClient } = require('./zbrowser/client')
 const pluginWindowCreationChannel = 'plugin-window:creation-complete'
 
 // ── plugin.api 统一 IPC 公共方法（与 utools 写法一致）──
@@ -85,8 +87,13 @@ electron.ipcRenderer.on('__ipc_sendto_relay__', (_event, payload) => {
   const { senderId, channel, args } = payload
   if (typeof senderId !== 'number') return
   if (typeof channel !== 'string' || !channel) return
-  // 中继消息不能递归分发或冒充主进程的窗口创建通知。
-  if (channel === '__ipc_sendto_relay__' || channel === pluginWindowCreationChannel) return
+  // 禁止中继递归分发或冒充宿主的窗口创建通知和定时任务。
+  if (
+    channel === '__ipc_sendto_relay__' ||
+    channel === pluginWindowCreationChannel ||
+    channel.startsWith('plugin:scheduled-tasks:')
+  )
+    return
   if (!Array.isArray(args)) return
 
   // 兼容边界：只补 senderId，不模拟完整 IpcRendererEvent
@@ -107,6 +114,7 @@ let themeChangeCallback = null
 let logEntriesCallback = null
 let foundInPageCallback = null
 let internalApiPermissionsChangedCallback = null
+let scheduledTaskSubscription = null
 // 插件侧注册的 MCP 工具处理器，实际执行时由主进程回调到这里。
 const registeredTools = new Map()
 // 插件侧注册的 provider 处理器，按 type 存放，由主进程聚合后调用。
@@ -302,13 +310,11 @@ const osType = electron.ipcRenderer.sendSync('get-os-type')
 /**
  * 创建 zbrowser 客户端实例
  *
- * 加载 client.js 并注入 run() 方法（client.js 本身不包含 run）。
- * run() 将操作队列通过 ipcInvoke 发送到主进程的 ZBrowserExecutor。
+ * 为每个实例注入 run()，通过 IPC 将操作队列交给主进程执行。
  *
  * @returns {object} ZBrowserClient 实例（带 run 方法）
  */
 function createZBrowserClient() {
-  const { ZBrowserClient } = require('./zbrowser/client')
   const client = new ZBrowserClient()
   client.run = async function (ubrowserIdOrOptions, options) {
     if (this._queue.length === 0) throw new Error('no actions run')
@@ -401,7 +407,54 @@ async function requestPluginPayment(input, callback) {
   }
 }
 
+/**
+ * 注册当前插件文档接收定时任务的回调，新注册会替换旧回调。
+ * @param {Function} callback 接收任务触发信息，可返回 Promise。
+ * @returns {() => void} 注销本次注册的函数。
+ * @throws {TypeError} 回调不是函数时抛出。
+ */
+function onScheduledTask(callback) {
+  if (typeof callback !== 'function') throw new TypeError('定时任务回调必须是函数')
+  // 用独立的注册对象标记订阅，旧的注销函数不会清掉后续注册。
+  const subscription = { callback }
+  scheduledTaskSubscription = subscription
+  return () => {
+    if (scheduledTaskSubscription === subscription) scheduledTaskSubscription = null
+  }
+}
+
+electron.ipcRenderer.on('plugin:scheduled-tasks:has-handler', (_event, { callId }) => {
+  electron.ipcRenderer.send(`plugin:scheduled-tasks:handler-${callId}`, !!scheduledTaskSubscription)
+})
+
+electron.ipcRenderer.on('plugin:scheduled-tasks:run', async (_event, { callId, trigger }) => {
+  const channel = `plugin:scheduled-tasks:result-${callId}`
+  const callback = scheduledTaskSubscription?.callback
+  if (!callback) {
+    electron.ipcRenderer.send(channel, { success: false, error: '插件未注册定时任务回调' })
+    return
+  }
+
+  // 等回调完成后报告结果，避免把仍在运行的任务提前记为成功。
+  try {
+    await callback(trigger)
+    electron.ipcRenderer.send(channel, { success: true })
+  } catch (error) {
+    electron.ipcRenderer.send(channel, {
+      success: false,
+      error: error instanceof Error ? error.message : String(error)
+    })
+  }
+})
+
 window.ztools = {
+  scheduledTasks: {
+    create: (options) =>
+      electron.ipcRenderer.invoke('plugin:scheduled-tasks:create', toIpcCloneable(options)),
+    list: () => electron.ipcRenderer.invoke('plugin:scheduled-tasks:list'),
+    remove: (code) => electron.ipcRenderer.invoke('plugin:scheduled-tasks:remove', code),
+    on: onScheduledTask
+  },
   requestPayment: requestPluginPayment,
   getPaymentRecords: (query = {}) => ipcInvoke('getPaymentRecords', toIpcCloneable(query)),
   getAppName: () => 'ZTools',
@@ -810,6 +863,9 @@ window.ztools = {
   // 申请宿主高级 API（internal）使用权限，附带要申请的 API 通道名列表与用途说明
   requestInternalApiPermissions: (apis, reason) =>
     electron.ipcRenderer.invoke('plugin:request-internal-api-permissions', apis, reason),
+  // 等待用户处理本次申请，再返回本次申请中已生效的通道。
+  requestInternalApiPermissionsAndWait: (apis, reason) =>
+    electron.ipcRenderer.invoke('plugin:request-internal-api-permissions-and-wait', apis, reason),
   // 查询当前插件自身的高级 API 授权状态（fullAccess / granted / pending）
   getInternalApiPermissions: () =>
     electron.ipcRenderer.invoke('plugin:get-internal-api-permissions'),
@@ -1152,6 +1208,13 @@ window.ztools = {
      */
     getMarketInstallHistory: () =>
       electron.ipcRenderer.invoke('internal:get-market-install-history'),
+    /**
+     * 将本机兼容的市场插件合并到当前账号记录。
+     * @param {string} username 设置页显示的账号。
+     * @returns {Promise<{added: number, failed: number, error?: string}>} 合并结果。
+     */
+    mergeLocalMarketInstallHistory: (username) =>
+      electron.ipcRenderer.invoke('internal:merge-local-market-install-history', username),
     fetchPluginMarket: async () =>
       await electron.ipcRenderer.invoke('internal:fetch-plugin-market'),
     fetchPluginMarketRecommendations: async (limit) =>
@@ -1252,14 +1315,14 @@ window.ztools = {
     setWindowOpacity: async (opacity) =>
       await electron.ipcRenderer.invoke('internal:set-window-opacity', opacity),
     /**
-     * 预览或保存指定主题的 macOS 窗口背景色。
+     * 预览、保存或重置指定主题的窗口背景色。
      * @param {'light' | 'dark'} mode 要更新的主题
-     * @param {string | null} color RGBA 色值，传入 null 时恢复已保存的颜色
+     * @param {string | null} color RGBA 色值，null 在预览时恢复保存值，在保存时移除覆盖值
      * @param {boolean} preview 是否仅更新窗口预览
      * @returns {Promise<void>} 主进程完成更新后结束的 Promise
      */
-    updateMacWindowBackground: (mode, color, preview) =>
-      electron.ipcRenderer.invoke('internal:update-mac-window-background', mode, color, preview),
+    updateWindowBackground: (mode, color, preview) =>
+      electron.ipcRenderer.invoke('internal:update-window-background', mode, color, preview),
     setWindowDefaultHeight: async (height) =>
       await electron.ipcRenderer.invoke('internal:set-window-default-height', height),
     /**
@@ -1542,6 +1605,8 @@ window.ztools = {
     // ==================== 定时任务 API ====================
     getScheduledTasks: async () =>
       await electron.ipcRenderer.invoke('internal:get-scheduled-tasks'),
+    previewScheduledTask: (schedule) =>
+      electron.ipcRenderer.invoke('internal:preview-scheduled-task', toIpcCloneable(schedule)),
     saveScheduledTask: async (draft) =>
       await electron.ipcRenderer.invoke('internal:save-scheduled-task', draft),
     deleteScheduledTask: async (id) =>
@@ -2064,11 +2129,8 @@ function handlePluginEscape(event) {
 window.addEventListener('keydown', handlePluginEscape, false)
 
 // 监听主进程获取插件模式的请求
-electron.ipcRenderer.on('get-plugin-mode', (event, { featureCode, callId }) => {
-  // console.log('收到获取插件模式请求:', featureCode)
-  const mode =
-    window.exports && window.exports[featureCode] ? window.exports[featureCode].mode : undefined
-  electron.ipcRenderer.send(`plugin-mode-result-${callId}`, mode)
+electron.ipcRenderer.on('get-plugin-mode', (_event, { featureCode, callId }) => {
+  electron.ipcRenderer.send(`plugin-mode-result-${callId}`, window.exports?.[featureCode]?.mode)
 })
 
 // ==================== 列表模式 (mode: 'list') ====================

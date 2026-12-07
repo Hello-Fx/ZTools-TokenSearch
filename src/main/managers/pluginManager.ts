@@ -33,6 +33,7 @@ import lmdbInstance from '../core/lmdb/lmdbInstance'
 import databaseAPI from '../api/shared/database'
 import proxyManager from './proxyManager'
 import type { PluginEnterPayload, PluginMainWindowLaunchState } from '../../shared/pluginLaunch'
+import type { ScheduledTaskTrigger } from '../../shared/scheduledTasks'
 import { sendPluginLifecycle } from '../core/pluginLifecycle'
 import {
   createPluginViewReadiness,
@@ -40,6 +41,7 @@ import {
   type PluginViewReadiness
 } from '../core/pluginViewReadiness'
 import devToolsShortcut, { getDevToolsMode } from '../utils/devToolsShortcut'
+import { clearWebContentsHover } from '../utils/windowHover'
 import windowManager from './windowManager'
 import {
   getDetachedWindowSizeKey,
@@ -55,6 +57,7 @@ const PLUGIN_OUT_GRACE_MS = 200
 const PLUGIN_LAUNCH_READY_TIMEOUT_MS = 15000
 // 搜索结果不能被慢插件长时间阻塞，mainPush 查询使用更短的等待。
 const PLUGIN_MAIN_PUSH_READY_TIMEOUT_MS = 5000
+const HEADLESS_FEATURE_TIMEOUT_MS = 30000
 
 /**
  * 为插件视图注册外部链接拦截器
@@ -425,6 +428,7 @@ export class PluginManager extends MainWindowClient {
   // 跟踪每个插件上次进入的状态（用于单例重入判断）
   private pluginLastEnterState: Map<string, PluginLastEnterState> = new Map()
   private preloadTasks = new Map<string, Promise<void>>()
+  private activeScheduledCalls = new Set<string>()
 
   /**
    * 获取插件默认高度
@@ -870,7 +874,8 @@ export class PluginManager extends MainWindowClient {
       const cached = this.pluginViews.find((v) => v.path === currentPath)
       const pluginName = cached?.name
 
-      // 仅移除视图以达到隐藏效果，但保留实例以便复用
+      // 先清除悬停，再移除并缓存视图，防止重新挂载后出现旧高亮。
+      clearWebContentsHover(pluginView.webContents)
       this.mainWindow.contentView.removeChildView(pluginView)
       // 隐藏时按策略决定是否启用节流
       this.applyBackgroundThrottlingByPolicy(pluginView, currentPath, true)
@@ -918,6 +923,8 @@ export class PluginManager extends MainWindowClient {
     if (!this.pluginView || !this.mainWindow) return
     const pluginView = this.pluginView
     console.log('[Plugin] 检测到主渲染进程刷新，移除当前插件视图以防叠层:', this.currentPluginPath)
+    // 宿主刷新会保留插件实例，移除前清除它的悬停。
+    clearWebContentsHover(pluginView.webContents)
     this.mainWindow.contentView.removeChildView(pluginView)
     this.pluginView = null
     this.currentPluginPath = null
@@ -1740,7 +1747,76 @@ export class PluginManager extends MainWindowClient {
   }
 
   /**
-   * 调用无界面插件方法
+   * 检查发起创建的插件页面是否已注册定时任务回调。
+   * @param contents 插件页面
+   * @returns 已注册定时任务回调时为 true
+   */
+  public hasScheduledTaskHandler(contents: WebContents): Promise<boolean> {
+    return this.requestPluginReply(
+      contents,
+      'plugin:scheduled-tasks:has-handler',
+      'plugin:scheduled-tasks:handler-',
+      {},
+      false,
+      1000
+    )
+  }
+
+  /**
+   * 后台加载或复用插件实例，投递定时任务回调。
+   * @param pluginPath 当前安装路径
+   * @param taskId 宿主用来避免任务重叠运行的内部标识
+   * @param trigger 定时任务的触发信息
+   * @param isAvailable 等待完成后重新校验安装状态
+   * @returns 已完成为 true，前一次调用仍未结束时为 false
+   * @throws 目标不可用、加载失败、回调缺失、执行异常或超时
+   */
+  public async runScheduledTask(
+    pluginPath: string,
+    taskId: string,
+    trigger: ScheduledTaskTrigger,
+    isAvailable: () => boolean
+  ): Promise<boolean> {
+    if (this.activeScheduledCalls.has(taskId)) return false
+    // 优先复用现有文档，冷启动时等待后台页面及 preload 就绪。
+    const detached = detachedWindowManager
+      .getAllWindows()
+      .find(
+        (item) =>
+          item.pluginPath === pluginPath &&
+          !item.view.webContents.isDestroyed() &&
+          !item.view.webContents.isLoadingMainFrame()
+      )
+    if (!detached) await this.preloadPlugin(pluginPath)
+    const plugin = detached ? undefined : this.pluginViews.find((item) => item.path === pluginPath)
+    const contents = detached?.view.webContents ?? plugin?.view.webContents
+    const document = plugin?.loading.ready
+    if (
+      !contents ||
+      (document && !(await waitForPluginViewReady(document, PLUGIN_LAUNCH_READY_TIMEOUT_MS)))
+    ) {
+      throw new Error('插件后台页面未就绪')
+    }
+    // 等待期间可能发生页面导航、插件更新或禁用，不向过期页面发送任务。
+    if (
+      !isAvailable() ||
+      contents.isDestroyed() ||
+      (plugin && (plugin.loading.ready !== document || !this.pluginViews.includes(plugin)))
+    ) {
+      throw new Error('插件已变化，无法执行定时任务')
+    }
+    if (this.activeScheduledCalls.has(taskId)) return false
+    await this.invokePluginCallback(contents, 'plugin:scheduled-tasks:run', { trigger }, taskId)
+    return true
+  }
+
+  /**
+   * 调用现有插件视图的无界面功能。
+   * @param pluginPath 插件路径
+   * @param featureCode 功能代码
+   * @param action 功能参数
+   * @returns 插件执行结果
+   * @throws 插件不存在、执行失败或超时
    */
   public callHeadlessPluginMethod(
     pluginPath: string,
@@ -1752,39 +1828,76 @@ export class PluginManager extends MainWindowClient {
       throw new Error('Plugin not found')
     }
 
-    if (plugin.view.webContents.isDestroyed()) {
+    return this.invokePluginCallback(plugin.view.webContents, 'call-plugin-method', {
+      featureCode,
+      action
+    })
+  }
+
+  /**
+   * 调用插件回调并等待回复。定时任务超时后保留运行标记，直到回调结束或文档离开。
+   * @param contents 执行功能的插件页面
+   * @param requestChannel 回调请求通道
+   * @param data 调用参数
+   * @param taskId 定时任务的运行标识
+   * @returns 插件函数执行的结果
+   * @throws 执行异常、超时或页面离开
+   */
+  private invokePluginCallback(
+    contents: WebContents,
+    requestChannel: 'call-plugin-method' | 'plugin:scheduled-tasks:run',
+    data: object,
+    taskId?: string
+  ): Promise<any> {
+    if (contents.isDestroyed()) {
       throw new Error('Plugin view is destroyed')
     }
-
-    console.log('[Plugin] 调用无界面插件方法:', { pluginPath, featureCode, action })
-
-    // 生成唯一的调用 ID
-    const callId = `${Date.now()}_${Math.random().toString(36).substring(2, 11)}`
-
-    // 创建 Promise 等待结果
+    const callId = `${Date.now()}_${Math.random().toString(36).slice(2)}`
+    const channel = taskId
+      ? `plugin:scheduled-tasks:result-${callId}`
+      : `plugin-method-result-${callId}`
+    // 定时任务只接收本次投递所用主文档的回复。
+    const ipc = taskId ? contents.mainFrame.ipc : contents.ipc
+    if (taskId) this.activeScheduledCalls.add(taskId)
     return new Promise((resolve, reject) => {
-      // 设置超时
-      const timeout = setTimeout(() => {
-        reject(new Error('Plugin method call timeout (30s)'))
-      }, 30000) // 30秒超时
-
-      // 监听一次性返回结果
-      plugin.view.webContents.ipc.once(`plugin-method-result-${callId}`, (_event, result) => {
+      /**
+       * 释放该调用关联的监听和运行标记。
+       * @returns 无返回值
+       */
+      const cleanup = (): void => {
         clearTimeout(timeout)
-
-        if (result.success) {
-          resolve(result.result)
-        } else {
-          reject(new Error(result.error))
-        }
-      })
-
-      // 发送调用请求
-      plugin.view.webContents.send('call-plugin-method', {
-        featureCode,
-        action,
-        callId
-      })
+        ipc.removeListener(channel, reply)
+        contents.removeListener('did-navigate', closed)
+        contents.removeListener('destroyed', closed)
+        contents.removeListener('render-process-gone', closed)
+        if (taskId) this.activeScheduledCalls.delete(taskId)
+      }
+      const reply = (
+        _event: Electron.IpcMainEvent,
+        result: { success: boolean; result?: unknown; error?: string }
+      ): void => {
+        cleanup()
+        if (result?.success) resolve(result.result)
+        else reject(new Error(result?.error || '插件功能执行失败'))
+      }
+      const closed = (): void => {
+        cleanup()
+        reject(new Error('插件页面已关闭或重载'))
+      }
+      const timeout = setTimeout(() => {
+        if (!taskId) cleanup()
+        reject(new Error('插件功能执行超时（30 秒）'))
+      }, HEADLESS_FEATURE_TIMEOUT_MS)
+      ipc.once(channel, reply)
+      contents.once('did-navigate', closed)
+      contents.once('destroyed', closed)
+      contents.once('render-process-gone', closed)
+      try {
+        contents.send(requestChannel, { ...data, callId })
+      } catch (error) {
+        cleanup()
+        reject(error)
+      }
     })
   }
 
@@ -2109,6 +2222,9 @@ export class PluginManager extends MainWindowClient {
       }
       sendPluginLifecycle(cached.view, 'PluginDetach')
 
+      // macOS 会在新窗口首帧前迁移页面，先清除原宿主留下的悬停。
+      clearWebContentsHover(cached.view.webContents)
+
       // 使用新的分离窗口管理器创建窗口（使用缓存的搜索框状态）
       const detachedWindow = detachedWindowManager.createDetachedWindow(
         cached.path,
@@ -2134,8 +2250,8 @@ export class PluginManager extends MainWindowClient {
         return { success: false, error: '创建独立窗口失败' }
       }
 
-      // 从主窗口中移除插件视图
-      this.mainWindow.contentView.removeChildView(this.pluginView)
+      // macOS 已迁移页面，其余平台仍在标题栏加载完成后挂载正文。
+      if (process.platform !== 'darwin') this.mainWindow.contentView.removeChildView(cached.view)
 
       // 从缓存中移除
       const index = this.pluginViews.findIndex((v) => v.path === this.currentPluginPath)

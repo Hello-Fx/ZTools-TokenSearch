@@ -2,6 +2,7 @@ import { is, platform } from '@electron-toolkit/utils'
 import {
   app,
   BrowserWindow,
+  dialog,
   globalShortcut,
   Menu,
   nativeImage,
@@ -26,12 +27,14 @@ import { WINDOW_DEFAULT_HEIGHT, WINDOW_WIDTH } from '../common/constants'
 import detachedWindowManager from '../core/detachedWindowManager'
 import {
   applyHostWindowOpacity,
+  getHostWindowMaterial,
   getWindowsHostWindowOptions,
   initializeWindowsHostWindowMaterial
 } from '../utils/windowMaterial'
 import { isWindows11 } from '../utils/windowUtils'
 import pluginManager from './pluginManager'
 import { prepareMacPanelForShow } from '../utils/macPanelSpace'
+import { installWindowHoverReset } from '../utils/windowHover'
 import {
   normalizeCompactMainWindowHeader,
   resolveMainWindowHeaderHeight
@@ -44,6 +47,7 @@ import { HiddenWindowSleep } from '../common/hiddenWindowSleep'
 const WINDOW_BLUR_DRAG_INPUT_CONSUMER = 'window-blur-drag'
 const DEFAULT_MODAL_DIALOG_BLUR_HIDE_RELEASE_DELAY_MS = 500
 const WINDOWS_HOTKEY_REFOCUS_DELAY_MS = 80
+const WINDOWS_SEARCH_REVEAL_TIMEOUT_MS = 120
 const HOTKEY_TRANSIENT_BLUR_MS = 350
 
 interface WindowShowOptions {
@@ -55,6 +59,8 @@ interface WindowsHotkeyFocus {
   window: BrowserWindow
   blurUntil: number
   retry: ReturnType<typeof setTimeout> | null
+  showing: boolean
+  blurRefocusScheduled: boolean
 }
 
 /**
@@ -95,12 +101,14 @@ class WindowManager {
   private sleeping = false
   private restoring: Promise<BrowserWindow | null> | null = null
   private wakeRequest = 0
+  private searchRevealRequest: number | undefined
   private lastShownAt = Date.now()
   private savedSearch: SleepingSearch | null = null
   private tray: Tray | null = null
   private trayMenu: Menu | null = null // 托盘菜单
   private currentShortcut = 'Option+Z' // 当前注册的快捷键
   private isDoubleTapMode = false // 当前呼出快捷键是否为双击修饰键模式
+  private shortcutRegistrationError: string | null = null // 最近一次快捷键注册失败的原因
   private static readonly MODIFIER_NAMES = ['Command', 'Ctrl', 'Alt', 'Option', 'Shift']
   private isQuitting = false // 是否正在退出应用
   private previousActiveWindow: {
@@ -142,10 +150,11 @@ class WindowManager {
   private isPreparingMacSpace = false // 透明迁移阶段不恢复输入焦点，正式显示时再恢复
   private windowsHotkeyFocus: WindowsHotkeyFocus | null = null
   private transientBlurSuppressTimer: ReturnType<typeof setTimeout> | null = null
-  private transientBlurSuppressUntil: number = 0 // 瞬时 blur 抑制截止时间戳，取最长值避免提前释放
+  private pendingMacSummonBlur = false // macOS 唤出期间未由鼠标操作处理的失焦
   // 全局左键状态用于区分“点击外部关闭”和“从外部拖文件进窗口”。拖拽时 blur 先挂起，等 mouseup 再判断。
   private leftMouseDown: boolean = false // 全局左键是否按下，用于拖拽时延迟 blur 隐藏
-  private pendingBlurHideOnMouseUp: boolean = false // blur 时左键按下，等待 mouseup 再决定是否隐藏
+  private windowsOutsideMouseDown = false // 等待 mouseup 确认 Windows 前台是否已切走
+  private pendingBlurHideOnMouseUp: boolean = false // 有待处理的窗外操作，等待 mouseup 再决定是否隐藏
   private pendingBlurHideTimer: ReturnType<typeof setTimeout> | null = null // mouseup 兜底定时器
   private mouseStateTrackingStarted: boolean = false
   private appShortcuts: Map<string, string> = new Map() // 应用快捷键映射表 (快捷键 -> 目标指令)
@@ -197,15 +206,21 @@ class WindowManager {
     return Number(button) === 1
   }
 
+  /**
+   * 判断屏幕坐标是否落在主窗口的像素范围内。
+   * @param point 待检查的屏幕坐标（DIP）。
+   * @returns 坐标在窗口范围内时返回 true。
+   */
   private isPointInsideMainWindow(point: { x: number; y: number }): boolean {
     if (!this.mainWindow) return false
 
+    // 右边界和下边界是窗口外的第一个坐标。
     const bounds = this.mainWindow.getBounds()
     return (
       point.x >= bounds.x &&
-      point.x <= bounds.x + bounds.width &&
+      point.x < bounds.x + bounds.width &&
       point.y >= bounds.y &&
-      point.y <= bounds.y + bounds.height
+      point.y < bounds.y + bounds.height
     )
   }
 
@@ -217,39 +232,77 @@ class WindowManager {
   }
 
   /**
-   * 判断当前是否应阻止失焦自动隐藏，E2E 模式始终保持窗口可见。
-   *
-   * @returns 需要阻止失焦隐藏时返回 true。
+   * 检查文件关联、模态对话框和 E2E 是否要求保留主窗口。
+   * @returns 需要忽略失焦和窗外点击时返回 true。
    */
   private isBlurHideSuppressed(): boolean {
     return (
-      process.env.ZTOOLS_E2E === '1' ||
-      this.suppressBlurHide ||
-      this.modalDialogBlurHideSuppressed ||
-      this.transientBlurSuppressTimer !== null
+      process.env.ZTOOLS_E2E === '1' || this.suppressBlurHide || this.modalDialogBlurHideSuppressed
     )
   }
 
   /**
-   * 短暂抑制 blur 自动隐藏窗口。
-   *
-   * 窗口激活/呼出瞬间（尤其在其它应用处于全屏时抢焦点）系统可能补发一次瞬时 blur，
-   * 若不抑制会立刻触发 hideWindow 造成"一闪而过"。多次调用取最长的抑制时长，
-   * 避免后一次较短抑制把先前更长的抑制提前释放。
+   * 为本次窗口唤出保留短暂的焦点稳定时间。
+   * @param window 本次唤出的宿主窗口。
+   * @param durationMs 保护时长，单位为毫秒。
+   * @returns 无返回值。
    */
-  private suppressBlurHideTransiently(durationMs: number): void {
-    const until = Date.now() + durationMs
-    if (this.transientBlurSuppressTimer && this.transientBlurSuppressUntil >= until) {
-      return
-    }
+  private suppressBlurHideTransiently(window: BrowserWindow, durationMs: number): void {
     if (this.transientBlurSuppressTimer) {
       clearTimeout(this.transientBlurSuppressTimer)
     }
-    this.transientBlurSuppressUntil = until
     this.transientBlurSuppressTimer = setTimeout(() => {
       this.transientBlurSuppressTimer = null
-      this.transientBlurSuppressUntil = 0
+      const pendingBlur = this.pendingMacSummonBlur
+      this.pendingMacSummonBlur = false
+
+      // 忽略过期窗口的事件，以及系统已经恢复焦点的瞬时失焦。
+      if (
+        !pendingBlur ||
+        this.isQuitting ||
+        this.mainWindow !== window ||
+        window.isDestroyed() ||
+        !window.isVisible() ||
+        this.isBlurHideSuppressed() ||
+        window.isFocused() ||
+        pluginManager.isPluginViewFocused()
+      ) {
+        return
+      }
+
+      // 按住左键时仍可能拖文件进窗口，由鼠标松开的位置决定。
+      if (this.leftMouseDown) {
+        this.deferBlurHideUntilMouseUp()
+      } else {
+        this.hideWindowAfterBlur()
+      }
     }, durationMs)
+  }
+
+  /**
+   * 清理 macOS 的失焦保护和 macOS、Windows 当前窗口的待处理鼠标操作。
+   * @returns 无返回值。
+   */
+  private cancelSummonBlur(): void {
+    if (!platform.isMacOS && !platform.isWindows) return
+
+    // 新一轮窗口显示不得继承上一轮的失焦或鼠标松开处理。
+    if (this.transientBlurSuppressTimer) clearTimeout(this.transientBlurSuppressTimer)
+    this.transientBlurSuppressTimer = null
+    this.pendingMacSummonBlur = false
+    this.windowsOutsideMouseDown = false
+    this.pendingBlurHideOnMouseUp = false
+    this.clearPendingBlurHideTimer()
+  }
+
+  /**
+   * 失焦后隐藏主窗口，让用户刚切换到的应用保留焦点。
+   * @returns 无返回值。
+   */
+  private hideWindowAfterBlur(): void {
+    // 记录自动隐藏时刻以避免同一次托盘点击又唤出窗口。
+    this.lastBlurHideTime = Date.now()
+    this.hideWindow(false)
   }
 
   private beginModalDialogBlurHideSuppression(): void {
@@ -287,6 +340,10 @@ class WindowManager {
     )
   }
 
+  /**
+   * 将本次外部鼠标操作留到松开时处理。
+   * @returns 无返回值。
+   */
   private deferBlurHideUntilMouseUp(): void {
     this.pendingBlurHideOnMouseUp = true
     this.clearPendingBlurHideTimer()
@@ -297,25 +354,27 @@ class WindowManager {
       if (!this.pendingBlurHideOnMouseUp) return
 
       this.pendingBlurHideOnMouseUp = false
-      if (this.isBlurHideSuppressed()) return
+      if (this.isBlurHideSuppressed() || this.transientBlurSuppressTimer) return
       if (this.mainWindow?.isFocused()) return
       if (pluginManager.isPluginViewFocused()) return
 
-      this.lastBlurHideTime = Date.now()
-      this.hideWindow(false)
+      this.hideWindowAfterBlur()
     }, 15000)
   }
 
+  /**
+   * 按外部鼠标操作的落点决定保留主窗口或隐藏。
+   * @returns 无返回值。
+   */
   private resolveDeferredBlurHideOnMouseUp(): void {
+    // 本次鼠标操作已经决定窗口去留，清除保护期内的待处理失焦。
     this.pendingBlurHideOnMouseUp = false
+    this.pendingMacSummonBlur = false
     this.clearPendingBlurHideTimer()
 
-    this.resolveMouseUpVisibility()
-  }
-
-  private resolveMouseUpVisibility(): void {
     if (!this.mainWindow?.isVisible()) return
     if (this.isBlurHideSuppressed()) return
+    if (!platform.isMacOS && this.transientBlurSuppressTimer) return
 
     // 拖拽最终落在窗口内时保持窗口；落在窗口外时按普通外部点击处理并关闭。
     const cursorPoint = screen.getCursorScreenPoint()
@@ -326,18 +385,39 @@ class WindowManager {
       return
     }
 
-    this.lastBlurHideTime = Date.now()
-    this.hideWindow(false)
+    this.hideWindowAfterBlur()
   }
 
+  /**
+   * 跟踪全局左键，兼顾窗外点击和从其他应用拖入文件。
+   * @returns 无返回值。
+   */
   private startMouseStateTracking(): void {
     if (this.mouseStateTrackingStarted) return
     this.mouseStateTrackingStarted = true
 
     // 使用主进程的全局鼠标事件，而不是渲染层 drag 事件，因为 blur 会早于文件进入渲染层发生。
     globalInputManager.on(WINDOW_BLUR_DRAG_INPUT_CONSUMER, 'mousedown', (event) => {
-      if (this.isLeftMouseButton(event.button)) {
-        this.leftMouseDown = true
+      if (!this.isLeftMouseButton(event.button)) return
+      this.leftMouseDown = true
+
+      const host = this.mainWindow
+      if (!host?.isVisible() || this.isBlurHideSuppressed()) return
+
+      if (platform.isWindows) {
+        this.windowsOutsideMouseDown = !this.isPointInsideMainWindow(screen.getCursorScreenPoint())
+        if (this.windowsOutsideMouseDown && !this.isWindowsForeground(host)) {
+          // 用户已在操作窗外内容，取消补激活，避免抢回前台。
+          this.cancelWindowsHotkeyFocus()
+          this.deferBlurHideUntilMouseUp()
+        }
+      } else if (
+        platform.isMacOS &&
+        this.transientBlurSuppressTimer &&
+        !this.isPreparingMacSpace &&
+        !this.isPointInsideMainWindow(screen.getCursorScreenPoint())
+      ) {
+        this.deferBlurHideUntilMouseUp()
       }
     })
 
@@ -345,7 +425,15 @@ class WindowManager {
       if (!this.isLeftMouseButton(event.button)) return
 
       this.leftMouseDown = false
-      if (this.pendingBlurHideOnMouseUp) {
+      const outsideWindowsPress = this.windowsOutsideMouseDown
+      this.windowsOutsideMouseDown = false
+
+      // 原生补激活后可能只切换了 Win32 前台，Electron 没发出 blur。
+      const host = this.mainWindow
+      if (
+        this.pendingBlurHideOnMouseUp ||
+        (outsideWindowsPress && host?.isVisible() && !this.isWindowsForeground(host))
+      ) {
         this.resolveDeferredBlurHideOnMouseUp()
       }
     })
@@ -574,16 +662,24 @@ class WindowManager {
 
     // 生命周期以原生可见性为准，覆盖快捷键、失焦、插件和直接 hide()。
     const host = this.mainWindow
+    // macOS Space 迁移会临时显示和隐藏窗口，只在实际退出时清除悬停。
+    installWindowHoverReset(host, () => !this.isPreparingMacSpace)
     host.on('hide', () => {
       if (this.isPreparingMacSpace || this.mainWindow !== host) return
       this.cancelWindowsHotkeyFocus()
+      this.cancelSummonBlur()
       this.sleep.hide()
     })
     host.once('closed', () => {
       if (this.windowsHotkeyFocus?.window === host) this.cancelWindowsHotkeyFocus()
+      if (this.mainWindow === host) this.cancelSummonBlur()
     })
+    /**
+     * 在主窗口正式显示时重置休眠计时并记录显示时间。
+     * @returns 无返回值。
+     */
     host.on('show', () => {
-      if (this.isPreparingMacSpace) return
+      if (this.isPreparingMacSpace || this.mainWindow !== host) return
       this.sleep.reset()
       this.lastShownAt = Date.now()
     })
@@ -700,12 +796,44 @@ class WindowManager {
     })
 
     host.on('blur', () => {
-      if (this.mainWindow !== host || this.isBlurHideSuppressed()) return
+      if (this.mainWindow !== host || this.isPreparingMacSpace || this.isBlurHideSuppressed())
+        return
+      // 主动收起后补发的 Windows blur 不应触发防止托盘回弹的冷却。
+      if (platform.isWindows && !host.isVisible()) return
       const activation = this.windowsHotkeyFocus
       if (activation?.window === host) {
-        // 原生补激活可能收到排队的 blur；真正切到其它窗口时仍按原规则隐藏。
-        if (Date.now() < activation.blurUntil && this.isWindowsForeground(host)) return
+        // 同步显示回调返回前，原生流程仍在切换前台，不能按中间状态关闭宿主。
+        if (activation.showing) return
+        // 原生激活后，排队的 blur 可能让 Electron 失去输入焦点，即使 HWND 仍在前台。
+        if (Date.now() < activation.blurUntil && this.isWindowsForeground(host)) {
+          if (!activation.blurRefocusScheduled) {
+            activation.blurRefocusScheduled = true
+            // 等当前 blur 派发完成，仅为仍在前台的本次宿主恢复一次 Electron 焦点。
+            setImmediate(() => {
+              if (
+                this.windowsHotkeyFocus === activation &&
+                this.mainWindow === host &&
+                !host.isDestroyed() &&
+                host.isVisible() &&
+                !host.isFocused() &&
+                this.isWindowsForeground(host)
+              ) {
+                host.focus()
+              }
+            })
+          }
+          return
+        }
         this.cancelWindowsHotkeyFocus()
+      }
+
+      if (this.transientBlurSuppressTimer) {
+        // macOS 在保护期内保留失焦，有鼠标操作时优先按最终落点处理。
+        if (platform.isMacOS) {
+          if (this.leftMouseDown) this.deferBlurHideUntilMouseUp()
+          else this.pendingMacSummonBlur = true
+        }
+        return
       }
 
       // 左键仍按下时可能是从外部拖文件进窗口，先等 mouseup 再决定是否隐藏。
@@ -723,19 +851,16 @@ class WindowManager {
         }
         this.blurHideTimer = setTimeout(() => {
           this.blurHideTimer = null
-          if (this.isBlurHideSuppressed()) return
+          if (this.isBlurHideSuppressed() || this.transientBlurSuppressTimer) return
           // 主窗口重新获焦 → 不隐藏
           if (this.mainWindow?.isFocused()) return
           // 插件视图持有焦点（应用内部切换）→ 不隐藏
           if (pluginManager.isPluginViewFocused()) return
           // 确认是点击了其他窗口，隐藏
-          this.lastBlurHideTime = Date.now()
-          this.hideWindow(false)
+          this.hideWindowAfterBlur()
         }, 150)
       } else {
-        // macOS / Windows：原有行为不变
-        this.lastBlurHideTime = Date.now()
-        this.hideWindow(false)
+        this.hideWindowAfterBlur()
       }
     })
 
@@ -834,8 +959,13 @@ class WindowManager {
     this.createTrayMenu()
 
     if (platform.isLinux && this.trayMenu) {
-      // Linux 下往往无法触发 click 事件，直接使用原生菜单
+      // Linux 用 StatusNotifierItem：必须显式设置原生菜单，否则托盘不显示菜单
       this.tray.setContextMenu(this.trayMenu)
+
+      // KDE/XFCE 等会发送激活事件；GNOME 下不触发，属于无害的额外绑定
+      this.tray.on('click', () => {
+        this.toggleWindow()
+      })
     } else {
       // 左键点击：切换窗口显示
       this.tray.on('click', () => {
@@ -859,6 +989,20 @@ class WindowManager {
   private createTrayMenu(): void {
     if (!this.tray) return
 
+    // Linux 下应用无法可靠抢占全局快捷键，提供入口交给 GNOME 持有。
+    // 该操作会写入用户的自定义快捷键，故做成菜单项而非启动时静默执行。
+    const linuxShortcutItems: Electron.MenuItemConstructorOptions[] = platform.isLinux
+      ? [
+          {
+            label: '安装系统唤出快捷键…',
+            click: () => {
+              void this.installLinuxShortcut()
+            }
+          },
+          { type: 'separator' as const }
+        ]
+      : []
+
     // 使用普通菜单项显示游戏模式状态，避免原生 checkbox 为整个菜单预留勾选栏。
     this.trayMenu = Menu.buildFromTemplate([
       {
@@ -867,6 +1011,7 @@ class WindowManager {
           this.toggleWindow()
         }
       },
+      ...linuxShortcutItems,
       {
         label: dndManager.manualEnabled ? '游戏模式 ✓' : '游戏模式',
         click: () => {
@@ -910,6 +1055,23 @@ class WindowManager {
     if (platform.isLinux) {
       this.tray.setContextMenu(this.trayMenu)
     }
+  }
+
+  /**
+   * Linux：把当前唤出快捷键注册为 GNOME 自定义快捷键。
+   */
+  private async installLinuxShortcut(): Promise<void> {
+    const { installGnomeShortcut } = await import('../core/linuxShortcutIntegration')
+    const result = installGnomeShortcut(this.currentShortcut)
+
+    await dialog.showMessageBox({
+      type: result.success ? 'info' : 'warning',
+      title: '系统唤出快捷键',
+      message: result.success ? '设置成功' : '设置失败',
+      detail: result.message,
+      buttons: ['确定'],
+      noLink: true
+    })
   }
 
   /**
@@ -969,7 +1131,18 @@ class WindowManager {
     })
 
     if (!ret) {
-      console.error(`快捷键注册失败: ${keyToRegister} 已被占用，回滚到旧快捷键: ${oldShortcut}`)
+      // 仅 Wayland 下区分原因：那里失败多为合成器/portal 拒绝授予绑定，并非「被占用」。
+      // 其它平台保持不设置，设置页仍回落为原有的「快捷键已被占用」提示。
+      if (
+        process.platform === 'linux' &&
+        process.env.ZTOOLS_NATIVE_WAYLAND === '1' &&
+        (process.env.XDG_SESSION_TYPE === 'wayland' || !!process.env.WAYLAND_DISPLAY)
+      ) {
+        this.shortcutRegistrationError = `快捷键 ${keyToRegister} 注册失败：Wayland 不允许应用抢占全局快捷键，可在托盘菜单中安装系统唤出快捷键`
+      }
+      console.error(
+        `快捷键注册失败: ${keyToRegister}${this.shortcutRegistrationError ? '' : ' 已被占用'}，回滚到旧快捷键: ${oldShortcut}`
+      )
       // 注册失败，回滚：重新注册旧的快捷键
       if (oldIsDoubleTapMode) {
         const oldModifier = oldShortcut.split('+')[0]
@@ -983,6 +1156,7 @@ class WindowManager {
       }
       return false
     } else {
+      this.shortcutRegistrationError = null
       this.currentShortcut = keyToRegister
       this.isDoubleTapMode = false
       console.log(`快捷键 ${keyToRegister} 注册成功`)
@@ -1023,6 +1197,19 @@ class WindowManager {
   }
 
   /**
+   * 按窗口可见性切换显示状态，供 `--toggle` 第二实例调用。
+   * @returns 无返回值。
+   */
+  public toggleWindowVisibility(): void {
+    // XWayland 可能显示窗口却不给它焦点，隐藏这样的窗口时保留当前前台应用。
+    if (this.mainWindow?.isVisible()) {
+      this.hideWindow(this.mainWindow.isFocused())
+      return
+    }
+    this.showWindow({ windowsHotkey: platform.isWindows })
+  }
+
+  /**
    * 切换窗口可见性，休眠时保留触发方式以便窗口重建后恢复焦点。
    * @param doubleTap 是否由双击修饰键触发。
    * @returns 无返回值。
@@ -1034,13 +1221,21 @@ class WindowManager {
       return
     }
 
-    // 同时检查焦点和可见性，避免弹窗后的焦点状态导致切换错误。
-    if (this.mainWindow.isFocused() && this.mainWindow.isVisible()) {
-      this.cancelWindowsHotkeyFocus()
-      this.recordFocusState()
-      this.mainWindow.blur()
-      this.mainWindow.hide()
-      void this.restorePreviousWindow()
+    const window = this.mainWindow
+    if (
+      window.isVisible() &&
+      (platform.isWindows ? this.isWindowsForeground(window) : window.isFocused())
+    ) {
+      if (platform.isWindows) {
+        // 收起时由系统交还焦点，避免先 blur 触发窗外失焦的处理。
+        this.hideWindow()
+      } else {
+        this.cancelWindowsHotkeyFocus()
+        this.recordFocusState()
+        window.blur()
+        window.hide()
+        void this.restorePreviousWindow()
+      }
       return
     }
 
@@ -1059,15 +1254,18 @@ class WindowManager {
 
   /**
    * 显示并聚焦主窗口，macOS 在每次呼出前登记当前 Space 且不激活应用。
+   * @param doubleTap 是否由双击修饰键触发唤出。
    * @returns 无返回值。
    * @throws Electron 设置窗口层级或显示窗口失败时抛出原始错误。
    */
-  private forceActivateWindow(): void {
+  private forceActivateWindow(doubleTap = false): void {
     if (!this.mainWindow) return
 
     if (platform.isMacOS) {
+      // 每次唤出重新开始保护，避免上一轮的失焦关闭当前窗口。
+      this.cancelSummonBlur()
+      this.suppressBlurHideTransiently(this.mainWindow, doubleTap ? HOTKEY_TRANSIENT_BLUR_MS : 200)
       // 全屏状态可能因 AX 权限或前台窗口缺失而未知，所有 Space 都走迁移流程。
-      this.suppressBlurHideTransiently(200)
       this.mainWindow.setAlwaysOnTop(true, 'modal-panel', 1)
       this.isPreparingMacSpace = true
       try {
@@ -1086,6 +1284,9 @@ class WindowManager {
       }
       return
     }
+
+    // Windows 新一轮显示前清除上一次尚未完成的点击。
+    if (platform.isWindows) this.cancelSummonBlur()
 
     // Windows / Linux：显示后重申层级并聚焦。
     this.mainWindow.show()
@@ -1115,44 +1316,122 @@ class WindowManager {
   }
 
   /**
-   * 在实际显示后为本次 Windows 唤出安排一次前台检查与补激活。
-   * @param window 本次已显示的主窗口。
+   * 在 Windows 原生输入队列附加期间显示主窗口，并按本次宿主的 HWND 激活。
+   * @param window 本次快捷键唤出的主窗口。
    * @returns 无返回值。
    */
-  private scheduleWindowsHotkeyRefocus(window: BrowserWindow): void {
-    const activation: WindowsHotkeyFocus = { window, blurUntil: 0, retry: null }
+  private showWindowsHotkeyWindow(window: BrowserWindow): void {
+    this.cancelSummonBlur()
+    const hwnd = window.getNativeWindowHandle()
+    const activation: WindowsHotkeyFocus = {
+      window,
+      blurUntil: 0,
+      retry: null,
+      showing: true,
+      blurRefocusScheduled: false
+    }
     this.windowsHotkeyFocus = activation
-    activation.retry = setTimeout(() => {
+
+    /**
+     * 激活本次窗口，首次尝试同时在原生回调中显示窗口。
+     * @param show 首次显示的同步回调，延迟重试时省略。
+     * @returns 无返回值。
+     */
+    const activate = (show?: () => void): void => {
       activation.retry = null
-      // 只操作本次仍可见的原宿主，不能让旧定时器激活重建后的窗口。
+      // 延迟调用只操作原请求中仍可见的宿主。
       if (this.windowsHotkeyFocus !== activation) return
       if (
         this.isQuitting ||
         this.mainWindow !== window ||
         window.isDestroyed() ||
-        !window.isVisible() ||
-        this.isWindowsForeground(window)
+        (!show && !window.isVisible())
       ) {
         this.cancelWindowsHotkeyFocus()
         return
       }
 
       activation.blurUntil = Date.now() + HOTKEY_TRANSIENT_BLUR_MS
-      NativeWindowManager.activateWindow(process.pid)
-      // PID 激活可能选中同进程的另一个窗口；用目标 HWND 验证结果。
-      if (this.windowsHotkeyFocus !== activation) return
+      if (show || !this.isWindowsForeground(window)) {
+        try {
+          NativeWindowManager.activateOwnWindow(hwnd, show)
+        } finally {
+          activation.showing = false
+        }
+      }
+
+      // 原生过程可能派发窗口事件，先确认本次请求和宿主仍有效。
+      if (this.windowsHotkeyFocus !== activation || window.isDestroyed() || !window.isVisible())
+        return
       if (!this.isWindowsForeground(window)) {
-        this.cancelWindowsHotkeyFocus()
+        if (show) {
+          // Windows 可能还在处理显示消息，按同一 HWND 复查并补激活一次。
+          activation.blurUntil = 0
+          activation.retry = setTimeout(activate, WINDOWS_HOTKEY_REFOCUS_DELAY_MS)
+        } else {
+          this.cancelWindowsHotkeyFocus()
+        }
         return
       }
 
-      // 只恢复已有输入目标，不再 show 或重发带清空逻辑的 focus-search。
-      if (pluginManager.getCurrentPluginView() !== null && this.lastFocusTarget === 'plugin') {
+      // 恢复现有输入目标，保持本轮 show 通知中的搜索内容和选区。
+      const focusPlugin =
+        pluginManager.getCurrentPluginView() !== null && this.lastFocusTarget === 'plugin'
+      if (!window.isFocused()) window.focus()
+      if (focusPlugin) {
         pluginManager.focusPluginView()
-      } else {
+      } else if (!window.webContents.isFocused()) {
         window.webContents.focus()
       }
-    }, WINDOWS_HOTKEY_REFOCUS_DELAY_MS)
+    }
+
+    activate(() => {
+      window.show()
+      window.setAlwaysOnTop(true)
+    })
+  }
+
+  /**
+   * 在 Windows 亚克力搜索窗口激活时，暂缓呈现尚未绘制完整的画面。
+   * @param window 正在唤出的隐藏宿主。
+   * @param request 本次唤出的编号。
+   * @returns 无返回值。
+   */
+  private deferWindowsSearchReveal(window: BrowserWindow, request: number): void {
+    // 只有取得原生遮挡后才等待回执，无法遮挡时继续正常唤出。
+    const hwnd = window.getNativeWindowHandle()
+    if (!NativeWindowManager.setNativeWindowRevealMask(hwnd, true)) return
+    const ipc = window.webContents.ipc
+
+    /**
+     * 恢复整窗可见性并释放本次回执和生命周期监听。
+     * @returns 无返回值。
+     */
+    const finish = (): void => {
+      clearTimeout(timeout)
+      ipc.removeListener('main-search-frame-ready', onFrameReady)
+      window.removeListener('hide', finish)
+      window.removeListener('closed', finish)
+      this.searchRevealRequest = undefined
+      if (!window.isDestroyed()) NativeWindowManager.setNativeWindowRevealMask(hwnd, false)
+    }
+
+    /**
+     * 只接受本次唤出的回执，避免快速重开时揭开下一次窗口。
+     * @param _event 当前 WebContents 的 IPC 事件。
+     * @param frameRequest 渲染页收到的唤出编号。
+     * @returns 无返回值。
+     */
+    const onFrameReady = (_event: Electron.IpcMainEvent, frameRequest: number): void => {
+      if (frameRequest === request) finish()
+    }
+
+    // 页面未就绪或绘制受阻时仍限时显示，按键焦点继续走原来的同步激活流程。
+    const timeout = setTimeout(finish, WINDOWS_SEARCH_REVEAL_TIMEOUT_MS)
+    this.searchRevealRequest = request
+    ipc.on('main-search-frame-ready', onFrameReady)
+    window.once('hide', finish)
+    window.once('closed', finish)
   }
 
   /**
@@ -1167,7 +1446,12 @@ class WindowManager {
     const restoreSubInput =
       this.lastFocusTarget === 'mainWindow' && pluginManager.isCurrentPluginSubInputVisible()
     contents.focus()
-    contents.send('focus-search', this.previousActiveWindow || null)
+    const windowInfo = this.previousActiveWindow || null
+    if (this.searchRevealRequest === undefined) {
+      contents.send('focus-search', windowInfo)
+    } else {
+      contents.send('focus-search', windowInfo, this.searchRevealRequest)
+    }
     if (restoreSubInput) {
       // 插件模式会跳过普通搜索处理；单独恢复光标，不清空插件输入。
       contents.send('focus-sub-input')
@@ -1317,11 +1601,13 @@ class WindowManager {
     // 取消自动返回搜索定时器
     this.cancelAutoBackToSearchTimer()
 
-    // 记录打开窗口前的激活窗口
-    const currentWindow = clipboardManager.getCurrentWindow()
+    // Windows 快捷键同步记录前台 HWND，避免使用仍在事件队列中的切换前记录。
+    const useWindowsHotkey = platform.isWindows && options.windowsHotkey
+    const currentWindow = useWindowsHotkey
+      ? NativeWindowManager.getActiveWindow()
+      : clipboardManager.getCurrentWindow()
+    if (useWindowsHotkey || currentWindow) this.previousActiveWindow = currentWindow
     if (currentWindow) {
-      this.previousActiveWindow = currentWindow
-
       // 唤醒黑名单检查：当前活动窗口在黑名单中时不弹出
       if (currentWindow.app) {
         const wakeupWindow = { ...currentWindow, app: currentWindow.app }
@@ -1338,21 +1624,26 @@ class WindowManager {
     // mainHide feature 启动时可能把插件视图高度压成 0，窗口重新显示时按需恢复
     pluginManager.restoreCurrentPluginViewHeightOnWindowShow()
 
-    // 保留非 Windows 双击路径原有的失焦保护。
-    if (!platform.isWindows && options.doubleTap) {
-      this.suppressBlurHideTransiently(HOTKEY_TRANSIENT_BLUR_MS)
+    // Linux 的双击唤出仍忽略保护期内的瞬时失焦。
+    if (platform.isLinux && options.doubleTap) {
+      this.suppressBlurHideTransiently(window, HOTKEY_TRANSIENT_BLUR_MS)
     }
 
-    // 使用强制激活逻辑（注意：show 事件会清除 isRestoringFocus 标志）。
-    this.forceActivateWindow()
+    // 搜索宿主恢复画面的等待不影响插件视图与已可见窗口。
     if (
-      options.windowsHotkey &&
-      request === this.wakeRequest &&
-      this.mainWindow === window &&
-      !window.isDestroyed() &&
-      window.isVisible()
+      platform.isWindows &&
+      !window.isVisible() &&
+      !pluginManager.getCurrentPluginPath() &&
+      getHostWindowMaterial(window) === 'acrylic'
     ) {
-      this.scheduleWindowsHotkeyRefocus(window)
+      this.deferWindowsSearchReveal(window, request)
+    }
+
+    if (useWindowsHotkey) {
+      // 首次 show 在原生激活过程中执行，show 事件仍负责恢复渲染页输入状态。
+      this.showWindowsHotkeyWindow(window)
+    } else {
+      this.forceActivateWindow(options.doubleTap)
     }
   }
 
@@ -1366,6 +1657,7 @@ class WindowManager {
 
     this.wakeRequest++
     this.cancelWindowsHotkeyFocus()
+    this.cancelSummonBlur()
     const wasMainWindowVisible = this.mainWindow?.isVisible() === true
 
     // 只有主窗口实际显示过，才记录并恢复其隐藏前的焦点状态。
@@ -1551,37 +1843,39 @@ class WindowManager {
   }
 
   /**
-   * 恢复之前激活的窗口
+   * 恢复唤出前的窗口，Windows 按原 HWND 恢复以保留应用的控件焦点。
+   * @returns 前台恢复成功或切换请求被系统接受时为 true。
    */
   public async restorePreviousWindow(): Promise<boolean> {
-    if (!this.previousActiveWindow) {
+    const previous = this.previousActiveWindow
+    if (!previous) {
       console.log('[Window] 没有记录的前一个激活窗口')
       return false
     }
 
-    const previousApp = this.previousActiveWindow.app
-    if (!previousApp) {
+    if (!previous.app && !platform.isWindows) {
       console.log('[Window] 前一个激活窗口缺少应用标识')
       return false
     }
 
-    // 忽略同类启动器工具，避免激活冲突
+    // 忽略同类启动器工具，避免激活冲突。
     const ignoredApps = ['uTools', 'Alfred', 'Raycast', 'Wox', 'Listary']
-    if (ignoredApps.includes(previousApp)) {
-      console.log(`跳过恢复同类工具: ${previousApp}`)
+    if (previous.app && ignoredApps.includes(previous.app)) {
+      console.log(`跳过恢复同类工具: ${previous.app}`)
       return false
     }
 
     try {
-      const success = clipboardManager.activateApp(this.previousActiveWindow)
-      if (success) {
-        console.log(`已恢复激活窗口: ${previousApp}`)
-        return true
-      } else {
-        // 静默失败，不报错（可能进程已关闭或窗口已销毁）
-        console.log(`无法恢复窗口: ${previousApp}`)
-        return false
-      }
+      // 原窗口消失时让系统保留当前焦点，不能按 PID 误激活另一个窗口。
+      const success = platform.isWindows
+        ? Boolean(
+            previous.hwnd &&
+            previous.pid &&
+            NativeWindowManager.restoreForegroundWindow(previous.hwnd, previous.pid)
+          )
+        : clipboardManager.activateApp(previous)
+      console.log(`[Window] 恢复窗口 ${previous.app || previous.pid}: ${success ? '成功' : '失败'}`)
+      return success
     } catch (error) {
       console.log('[Window] 恢复激活窗口时出现异常:', error)
       return false
@@ -1593,6 +1887,13 @@ class WindowManager {
    */
   public getCurrentShortcut(): string {
     return this.currentShortcut
+  }
+
+  /**
+   * 获取最近一次快捷键注册失败的原因，供设置页给出准确提示。
+   */
+  public getShortcutRegistrationError(): string | null {
+    return this.shortcutRegistrationError
   }
 
   /**

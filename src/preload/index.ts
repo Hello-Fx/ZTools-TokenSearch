@@ -3,35 +3,37 @@ import type { SearchWallpaperConfig } from '@shared/searchWallpaper'
 import type { AiRequestStatusChange } from '@shared/aiRequestStatus'
 import type { CommandServiceClient, PanelSearchSnapshot } from '@shared/commandService'
 import type { PluginMainWindowLaunchState } from '@shared/pluginLaunch'
-import type { MacWindowBackground } from '@shared/macWindowBackground'
+import type { WindowBackground } from '@shared/windowBackground'
 
 /**
- * 为宿主文档应用两种主题各自设定的 macOS RGBA 背景色。
- * @param background 主进程校验后的浅色和深色配置
+ * 为宿主文档应用两种主题各自设定的 RGBA 背景色。
+ * @param background 主进程校验后的浅色和深色覆盖值
  * @returns 无返回值
  */
-function applyMacWindowBackground(background: MacWindowBackground): void {
+function applyWindowBackground(background: Partial<WindowBackground>): void {
   const { style } = document.documentElement
-  style.setProperty('--mac-window-background-light', background.light)
-  style.setProperty('--mac-window-background-dark', background.dark)
+  // 移除未配置的覆盖值，让窗口恢复当前材质的默认颜色。
+  for (const mode of ['light', 'dark'] as const) {
+    style.setProperty(`--window-background-${mode}`, background[mode] ?? '')
+  }
 }
 
-if (process.platform === 'darwin' && process.isMainFrame) {
+if ((process.platform === 'darwin' || process.platform === 'win32') && process.isMainFrame) {
   window.addEventListener(
     'DOMContentLoaded',
     () => {
       // 先订阅实时更新，避免延迟返回的初始化配置覆盖刚保存的颜色。
       let updated = false
-      ipcRenderer.on('update-mac-window-background', (_event, background) => {
+      ipcRenderer.on('update-window-background', (_event, background) => {
         updated = true
-        applyMacWindowBackground(background)
+        applyWindowBackground(background)
       })
       void ipcRenderer
-        .invoke('get-mac-window-background')
+        .invoke('get-window-background')
         .then((background) => {
-          if (!updated) applyMacWindowBackground(background)
+          if (!updated) applyWindowBackground(background)
         })
-        .catch((error) => console.error('读取 macOS 窗口背景色失败:', error))
+        .catch((error) => console.error('读取窗口背景色失败:', error))
     },
     { once: true }
   )
@@ -261,6 +263,11 @@ const api = {
       ipcRenderer.removeListener('context-menu-command', handler)
     }
   },
+  /**
+   * 恢复搜索页输入，并按需在渲染帧之后通知 Windows 显示画面。
+   * @param callback 处理前台窗口上下文并恢复搜索布局和焦点。
+   * @returns 无返回值。
+   */
   onFocusSearch: (
     callback: (
       windowInfo?: {
@@ -276,9 +283,27 @@ const api = {
         className?: string
         hwnd?: number
       } | null
-    ) => void
+    ) => void | Promise<void>
   ) => {
-    ipcRenderer.on('focus-search', (_event, windowInfo) => callback(windowInfo))
+    /**
+     * 在输入恢复、尺寸请求和后续绘制之后回执本次唤出。
+     * @param _event IPC 通知事件。
+     * @param windowInfo 唤出前的活动窗口信息。
+     * @param revealRequest 需要等待画面时携带的唤出编号。
+     * @returns 处理完成后结束的 Promise。
+     */
+    ipcRenderer.on('focus-search', async (_event, windowInfo, revealRequest?: number) => {
+      const preparation = callback(windowInfo)
+      if (revealRequest === undefined) return
+      await preparation
+
+      // 给搜索结果和窗口尺寸留出两次绘制机会，避免单帧回执露出旧内容。
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => ipcRenderer.send('main-search-frame-ready', revealRequest))
+        })
+      })
+    })
   },
   onBackToSearch: (callback: () => void) => {
     ipcRenderer.on('back-to-search', callback)

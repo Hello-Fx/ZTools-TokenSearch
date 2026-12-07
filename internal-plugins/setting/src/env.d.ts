@@ -2,8 +2,11 @@
 /// <reference types="@ztools-center/ztools-api-types" />
 
 import type { SearchWallpaperConfig } from '@shared/searchWallpaper'
-import type { MacWindowBackground } from '@shared/macWindowBackground'
-import type { MarketInstallRecord } from '@shared/marketInstallHistory'
+import type { WindowBackground } from '@shared/windowBackground'
+import type {
+  MarketInstallRecord,
+  MergeLocalMarketInstallResult
+} from '@shared/marketInstallHistory'
 import type {
   AiProviderInput,
   AiProviderMutationResult,
@@ -139,6 +142,7 @@ declare global {
 
         // 插件市场
         getMarketInstallHistory: () => Promise<MarketInstallRecord[]>
+        mergeLocalMarketInstallHistory: (username: string) => Promise<MergeLocalMarketInstallResult>
         fetchPluginMarket: () => Promise<{
           success: boolean
           data?: any
@@ -376,8 +380,8 @@ declare global {
 
         // 窗口和设置
         setWindowOpacity: (opacity: number) => Promise<void>
-        updateMacWindowBackground: (
-          mode: keyof MacWindowBackground,
+        updateWindowBackground: (
+          mode: keyof WindowBackground,
           color: string | null,
           preview: boolean
         ) => Promise<void>
@@ -483,6 +487,9 @@ declare global {
 
         // 定时任务
         getScheduledTasks: () => Promise<import('@shared/scheduledTasks').ScheduledTaskView[]>
+        previewScheduledTask: (
+          schedule: import('@shared/scheduledTasks').ScheduledTaskSchedule
+        ) => Promise<{ times: number[]; error?: string }>
         saveScheduledTask: (
           draft: import('@shared/scheduledTasks').ScheduledTaskDraft
         ) => Promise<{ success: boolean; error?: string }>
