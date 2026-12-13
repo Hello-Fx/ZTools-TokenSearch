@@ -63,6 +63,11 @@ body::-webkit-scrollbar {
   --bg-color: #f4f4f4;
 }
 
+/* Linux 宿主使用透明窗口，设置页正文透出宿主窗口的明暗叠色。 */
+.os-linux:root {
+  --bg-color: transparent;
+}
+
 /* Windows 下根据 data-material 属性应用不同材质样式 */
 .os-windows[data-material='mica'] {
   --bg-color: transparent;
@@ -107,6 +112,36 @@ body::-webkit-scrollbar {
 
 .theme-pink {
   --primary-color: #db2777;
+}
+
+.skeleton-block {
+  --skeleton-base: color-mix(in srgb, var(--text-color) 10%, transparent);
+  --skeleton-highlight: color-mix(in srgb, var(--text-color) 4%, transparent);
+  display: block;
+  background: linear-gradient(
+    100deg,
+    var(--skeleton-base) 42%,
+    var(--skeleton-highlight) 50%,
+    var(--skeleton-base) 58%
+  );
+  background-size: 240% 100%;
+  animation: skeleton-shimmer 1.6s ease-in-out infinite;
+}
+
+@keyframes skeleton-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-block {
+    animation: none;
+    background: var(--skeleton-base);
+  }
 }
 
 @media (prefers-color-scheme: dark) {

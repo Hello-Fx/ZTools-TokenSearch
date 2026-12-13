@@ -245,12 +245,14 @@ pnpm build:unpack       # 打包但不生成安装包（调试用）
 - [Vue.js](https://vuejs.org/) - 渐进式 JavaScript 框架
 - [LMDB](http://www.lmdb.tech/) - 高性能嵌入式数据库
 
+感谢 [LINUX DO](https://linux.do/) 社区的交流与支持。
+
 ---
 
 <div align="center">
 
 **如果这个项目对你有帮助，请给个 Star ⭐️**
 
-Made with ❤️ by [lzx8589561](https://github.com/lzx8589561)
+Made with ❤️ by [ZToolsCenter](https://github.com/ZToolsCenter)
 
 </div>
