@@ -560,11 +560,12 @@ class WindowManager {
     const settings = databaseAPI.dbGet('settings-general')
     this.setCompactMainWindowHeader(settings?.compactMainWindowHeader === true)
 
-    // 根据平台设置不同的窗口配置
+    // 首次搜索测量可能早于显式唤出，保留构造时的完整布局作为初始定位基准。
+    const initialBounds = this.placement.getInitialBounds(this.getMainWindowHeaderHeight())
     const windowConfig: Electron.BrowserWindowConstructorOptions = {
       type: 'panel',
       title: 'ZTools',
-      ...this.placement.getInitialBounds(this.getMainWindowHeaderHeight()),
+      ...initialBounds,
       alwaysOnTop: true,
       frame: false, // 无边框
       resizable: false, // 禁止用户手动调整窗口大小
@@ -602,6 +603,7 @@ class WindowManager {
     }
 
     this.mainWindow = new BrowserWindow(windowConfig)
+    this.placement.recordWindowsLayout(this.mainWindow, initialBounds)
     initializeWindowsHostWindowMaterial(this.mainWindow)
     if (isWindows11()) {
       // 在首次显示前指定原生圆角，避免 DWM 隐藏过渡回退为直角矩形。
