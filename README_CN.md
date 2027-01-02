@@ -33,8 +33,8 @@ _uTools 的开源实现 | 支持 macOS 和 Windows_
 ## 📸 预览
 
 <div align="center">
-  <img src="./.github/assets/demo.gif" alt="ZTools 演示" width="600">
-  <p><i>快速启动应用和搜索功能演示</i></p>
+  <img src="./.github/assets/demo.gif" alt="ZTools 打开插件市场、切换深色主题并搜索应用的演示" width="740">
+  <p><i>输入「cj」找到插件市场，浏览效率工具，再切换到深色主题搜索应用。</i></p>
 </div>
 
 ### 界面展示
@@ -74,6 +74,16 @@ _uTools 的开源实现 | 支持 macOS 和 Windows_
 
 - **macOS**: `ztools-x.x.x.dmg` 或 `ZTools-x.x.x-arm64-mac.zip`
 - **Windows**: `ztools-x.x.x-setup.exe` 或 `ztools-x.x.x-win.zip`
+
+##### Windows ZIP 版使用程序目录存放数据
+
+1. 将 ZIP 完整解压到可写目录。如果 ZTools 正在运行，请先从托盘退出。
+2. 在 `ZTools.exe` 同一级创建名为 `.ztools` 的文件夹。
+3. 启动该目录中的 `ZTools.exe`。设置、插件、插件数据和 Chromium 会话数据会存放在这个文件夹中。
+
+首次启用时，空目录会初始化为新的数据空间。已有的用户数据会保留在原位置，便携模式关闭自动导入。退出 ZTools 后可备份 `.ztools`，或将它放到新解压版本的 `ZTools.exe` 旁。若程序目录的绝对路径发生变化，持久化的绝对路径（如插件路径）可能需要重新配置。
+
+ZIP 版未创建 `.ztools` 时，以及使用安装版时，继续使用用户主目录下的 `.ztools`。要切回用户主目录，请退出 ZIP 版并在程序目录中重命名 `.ztools` 文件夹。便携数据目录不可写时，启动提示会显示该目录的位置。
 
 #### 方式 2：从源码构建
 

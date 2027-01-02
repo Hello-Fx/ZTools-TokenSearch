@@ -6,8 +6,12 @@ const mocks = vi.hoisted(() => ({
   getHostWindowMaterial: vi.fn((): 'none' | 'acrylic' => 'none'),
   setNativeWindowRevealMask: vi.fn<(hwnd: Buffer, masked: boolean) => boolean>(),
   bindRecreatedMainWindow: vi.fn(),
+  raiseFloatingBallAboveMainWindow: vi.fn(),
   invalidateLaunchPrechecks: vi.fn(),
   getCurrentPluginPath: vi.fn<() => string | null>(() => null),
+  getCurrentPluginView: vi.fn<() => object | null>(() => null),
+  forceRepaintCurrentView: vi.fn(),
+  syncWindowsHostWindowMaterial: vi.fn(),
   hidePluginView: vi.fn(),
   showInNativeActivation: vi.fn<(hwnd: Buffer, show: () => void) => void>(),
   activateOwnWindow: vi.fn<(hwnd: Buffer) => boolean>(),
@@ -202,7 +206,9 @@ vi.mock('../../src/main/managers/pluginManager', () => ({
     invalidateLaunchPrechecks: mocks.invalidateLaunchPrechecks,
     onMainWindowVisibilityChanged: vi.fn(),
     getCurrentPluginPath: mocks.getCurrentPluginPath,
-    getCurrentPluginView: vi.fn(() => null),
+    getCurrentPluginView: mocks.getCurrentPluginView,
+    focusPluginView: vi.fn(),
+    forceRepaintCurrentView: mocks.forceRepaintCurrentView,
     isPluginViewFocused: vi.fn(() => false),
     isCurrentPluginSubInputVisible: vi.fn(() => false),
     restoreCurrentPluginViewHeightOnWindowShow: vi.fn()
@@ -214,7 +220,14 @@ vi.mock('../../src/main/utils/windowUtils', () => ({ isWindows11: vi.fn(() => fa
 vi.mock('../../src/main/utils/windowMaterial', () => ({
   getWindowsHostWindowOptions: vi.fn(() => ({})),
   getHostWindowMaterial: mocks.getHostWindowMaterial,
-  initializeWindowsHostWindowMaterial: vi.fn(),
+  /**
+   * 模拟原生亚克力在宿主显示时刷新边框。
+   * @param window 要监听的宿主窗口。
+   * @returns 无返回值。
+   */
+  initializeWindowsHostWindowMaterial: (window: MockBrowserWindow): void => {
+    window.on('show', mocks.syncWindowsHostWindowMaterial)
+  },
   applyHostWindowOpacity: vi.fn()
 }))
 
@@ -241,6 +254,7 @@ async function loadWindowManager(): Promise<TestWindowManager> {
     handleGlobalShortcutTrigger: vi.fn(),
     openSuperPanelAtCursor: vi.fn(),
     isFloatingBallEnabled: vi.fn(() => false),
+    raiseFloatingBallAboveMainWindow: mocks.raiseFloatingBallAboveMainWindow,
     toggleFloatingBall: vi.fn(),
     updateFloatingBallTheme: vi.fn(),
     checkUpdate: vi.fn()
@@ -289,6 +303,59 @@ describe('WindowManager Windows hotkey activation (#488)', () => {
     vi.unstubAllEnvs()
   })
 
+  it('在材质同步及插件重绘后合并显示和激活的悬浮球重排', async () => {
+    const manager = await loadWindowManager()
+    const win = manager.createWindow()
+    mocks.getCurrentPluginPath.mockReturnValue('fixture-plugin')
+    mocks.getCurrentPluginView.mockReturnValue({})
+    manager.updateFocusTarget('plugin')
+
+    manager.showWindow()
+    expect(win.isFocused()).toBe(true)
+    expect(mocks.raiseFloatingBallAboveMainWindow).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mocks.syncWindowsHostWindowMaterial).toHaveBeenCalledBefore(
+      mocks.forceRepaintCurrentView
+    )
+    expect(mocks.raiseFloatingBallAboveMainWindow).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(mocks.forceRepaintCurrentView).toHaveBeenCalledBefore(
+      mocks.raiseFloatingBallAboveMainWindow
+    )
+    expect(mocks.raiseFloatingBallAboveMainWindow).toHaveBeenCalledTimes(1)
+
+    // 可见窗口再次激活时不会发出 show，也要重新调整层级。
+    manager.showWindow()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mocks.forceRepaintCurrentView).toHaveBeenCalledTimes(1)
+    expect(mocks.raiseFloatingBallAboveMainWindow).toHaveBeenCalledTimes(2)
+  })
+
+  it('窗口关闭时取消等待执行的悬浮球重排', async () => {
+    const manager = await loadWindowManager()
+    const win = manager.createWindow()
+    const cancelImmediate = vi.spyOn(globalThis, 'clearImmediate')
+
+    win.show()
+    win.destroy()
+    expect(cancelImmediate).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mocks.raiseFloatingBallAboveMainWindow).not.toHaveBeenCalled()
+    cancelImmediate.mockRestore()
+  })
+
+  it('可见主窗口单独收到 focus 时重排悬浮球', async () => {
+    const manager = await loadWindowManager()
+    const win = manager.createWindow()
+    win.show()
+    await vi.advanceTimersByTimeAsync(0)
+    mocks.raiseFloatingBallAboveMainWindow.mockClear()
+
+    win.emit('focus')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mocks.raiseFloatingBallAboveMainWindow).toHaveBeenCalledExactlyOnceWith(win)
+  })
+
   it('仅校正可见窗口，屏幕变化与窗口重建都不会重复绑定监听', async () => {
     const manager = await loadWindowManager()
     const { screen } = await import('electron')
@@ -320,6 +387,33 @@ describe('WindowManager Windows hotkey activation (#488)', () => {
     recreated.destroy()
     expect(screen.listenerCount('display-removed')).toBe(0)
   })
+
+  it.each(['宿主隐藏', '管理器隐藏'] as const)(
+    '%s后不会在隐藏期间调整边界，并允许插件再次展开',
+    async (hide) => {
+      const manager = await loadWindowManager()
+      const { screen } = await import('electron')
+      vi.mocked(screen.getDisplayMatching).mockReturnValue({
+        id: 1,
+        workArea: { x: 0, y: 0, width: 1920, height: 1080 }
+      } as Electron.Display)
+      const win = manager.createWindow()
+      win.getBounds.mockReturnValue({ x: 100, y: 100, width: 800, height: 59 })
+      win.show()
+      manager.setWindowSizeLock(true)
+      manager.resizeMainWindow(600)
+      expect(win.setBounds).not.toHaveBeenCalled()
+
+      // 覆盖原生 hide() 和管理器入口，保留隐藏前尚未应用的请求高度。
+      if (hide === '宿主隐藏') win.hide()
+      else manager.hideWindow(false)
+      expect(win.setBounds).not.toHaveBeenCalled()
+
+      win.show()
+      manager.resizeMainWindow(600)
+      expect(win.setBounds).toHaveBeenCalledExactlyOnceWith({ width: 800, height: 600 })
+    }
+  )
 
   it('旧插件先等待休眠重建时，显式文件输入在同一就绪回执前作废旧预检', async () => {
     const manager = await loadWindowManager()

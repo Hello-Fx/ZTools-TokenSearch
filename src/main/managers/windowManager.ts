@@ -3,11 +3,12 @@ import { app, BrowserWindow, screen } from 'electron'
 import { getPreloadPath, getRendererPath } from '../utils/appBundlePath'
 
 import databaseAPI from '../api/shared/database'
+import { FloatingDialogWindow } from '../core/floatingDialogWindow'
 import floatingOverlayWindowManager from '../core/floatingOverlayWindowManager'
 
 import globalInputManager from '../core/globalInputManager.js'
 import { WindowManager as NativeWindowManager } from '../core/native/index.js'
-import { recordMacWindowHide } from '../core/screenCapture'
+import { recordWindowHide, recordWindowShow } from '../core/screenCapture'
 import clipboardManager from './clipboardManager'
 
 import { watchDisplayLayout } from '../utils/displayLayout'
@@ -28,7 +29,8 @@ import {
   normalizeCompactMainWindowHeader,
   resolveMainWindowHeaderHeight
 } from '../../shared/mainWindowLayout'
-import { MODIFIER_NAMES } from '../../shared/shortcut'
+import { MODIFIER_NAMES, normalizeShortcutModifiers } from '../../shared/shortcut'
+import type { ReservedQuickLaunchDigits } from '../../shared/searchPreferences'
 
 import type { SleepingSearch } from '../../shared/mainWindowSleep'
 import type { MainSearchInput } from '../../shared/mainSearch'
@@ -88,6 +90,12 @@ interface WindowManagerHost {
   handleGlobalShortcutTrigger(target: string, context: AppShortcutLaunchContext): Promise<void>
   openSuperPanelAtCursor(): void
   isFloatingBallEnabled(): boolean
+  /**
+   * 将悬浮球保持在目标主窗口上方，避免主窗口显示或重新聚焦后遮挡悬浮球。
+   * @param window 需要作为相对参考的主窗口实例。
+   * @returns 无返回值。
+   */
+  raiseFloatingBallAboveMainWindow(window: BrowserWindow): void
   toggleFloatingBall(): Promise<void>
   updateFloatingBallTheme(data: { primaryColor: string; customColor?: string }): void
   checkUpdate(): Promise<{ hasUpdate: boolean; success?: boolean; error?: string }>
@@ -100,6 +108,11 @@ interface WindowManagerHost {
 class WindowManager {
   private host!: WindowManagerHost
   private mainWindow: BrowserWindow | null = null
+  private pendingFloatingBallRaise?: {
+    window: BrowserWindow
+    repaintPlugin: boolean
+    immediate: NodeJS.Immediate
+  }
   private readonly placement = new WindowPlacement(() => this.mainWindow)
   private readonly blurHide = new BlurHidePolicy()
   private readonly mainWindowSleep = new MainWindowSleepController({
@@ -547,11 +560,12 @@ class WindowManager {
     const settings = databaseAPI.dbGet('settings-general')
     this.setCompactMainWindowHeader(settings?.compactMainWindowHeader === true)
 
-    // 根据平台设置不同的窗口配置
+    // 首次搜索测量可能早于显式唤出，保留构造时的完整布局作为初始定位基准。
+    const initialBounds = this.placement.getInitialBounds(this.getMainWindowHeaderHeight())
     const windowConfig: Electron.BrowserWindowConstructorOptions = {
       type: 'panel',
       title: 'ZTools',
-      ...this.placement.getInitialBounds(this.getMainWindowHeaderHeight()),
+      ...initialBounds,
       alwaysOnTop: true,
       frame: false, // 无边框
       resizable: false, // 禁止用户手动调整窗口大小
@@ -589,6 +603,7 @@ class WindowManager {
     }
 
     this.mainWindow = new BrowserWindow(windowConfig)
+    this.placement.recordWindowsLayout(this.mainWindow, initialBounds)
     initializeWindowsHostWindowMaterial(this.mainWindow)
     if (isWindows11()) {
       // 在首次显示前指定原生圆角，避免 DWM 隐藏过渡回退为直角矩形。
@@ -643,14 +658,16 @@ class WindowManager {
       host.on('move', onHostMoved)
     }
     /**
-     * 主窗口隐藏时关闭浮层、清理焦点并安排回收后台资源。
+     * 记录主窗口隐藏时刻，释放拖动尺寸锁、关闭浮层、清理焦点并安排后台资源回收。
      * @returns 无返回值。
      */
     const onHostHidden = (): void => {
+      // 直接调用原生 hide() 的路径也要解锁，保留隐藏窗口的边界。
+      if (this.mainWindow === host) this.placement.clearSizeLock()
       // 宿主已隐藏，立即取消该宿主的浮层会话。
       floatingOverlayWindowManager.closeForHiddenHost(host)
       // 插件可能先自行隐藏宿主，再发起截图。保留这次隐藏的时刻供取帧判断。
-      if (platform.isMacOS) recordMacWindowHide(host)
+      recordWindowHide(host)
       if (this.isPreparingMacSpace || this.mainWindow !== host) return
       this.cancelWindowsHotkeyFocus()
       this.cancelSummonBlur()
@@ -661,6 +678,11 @@ class WindowManager {
     host.on('hide', onHostHidden)
     host.once('closed', () => {
       stopWatchingLayout()
+      // 休眠或退出销毁宿主后，取消针对旧窗口的重绘与重排。
+      if (this.pendingFloatingBallRaise?.window === host) {
+        clearImmediate(this.pendingFloatingBallRaise.immediate)
+        this.pendingFloatingBallRaise = undefined
+      }
       if (this.windowsHotkeyFocus?.window === host) this.cancelWindowsHotkeyFocus()
       if (this.mainWindow === host) this.cancelSummonBlur()
     })
@@ -669,6 +691,8 @@ class WindowManager {
      * @returns 无返回值。
      */
     host.on('show', () => {
+      // 记录原生显示事件，供截图判断已有预抓帧是否覆盖该宿主。
+      recordWindowShow(host)
       if (this.isPreparingMacSpace || this.mainWindow !== host) return
       pluginManager.onMainWindowVisibilityChanged(true)
       this.mainWindowSleep.onShown()
@@ -686,6 +710,17 @@ class WindowManager {
     this.mainWindow.webContents.setZoomFactor(1.0) // 重置缩放为 100%
     this.mainWindow.webContents.setVisualZoomLevelLimits(1, 1) // 禁用未来缩放
 
+    // 每次创建主搜索窗口时，绑定该宿主自己的独立弹窗及失焦保护。
+    const floatingDialog = new FloatingDialogWindow(host, {
+      acquireBlurHideSuppression: this.acquireBlurHideSuppression.bind(this),
+      /**
+       * 读取弹窗各项外观设置的当前值。
+       * @param window 等待显示的弹窗。
+       * @returns 当前宿主外观快照。
+       */
+      getWindowAppearance: (window) => floatingOverlayWindowManager.getWindowAppearance(window)
+    })
+
     /**
      * 拦截宿主窗口的缩放按键并按当前视图分发应用快捷键。
      * @param event Electron 按键分发事件。
@@ -693,20 +728,26 @@ class WindowManager {
      * @returns 无返回值。
      */
     this.mainWindow.webContents.on('before-input-event', (event, input) => {
-      // 拦截缩放快捷键
-      if (input.control || input.meta) {
-        if (
-          input.key === '=' ||
-          input.key === '+' ||
-          input.key === '-' ||
-          input.key === '_' ||
-          input.key === '0'
-        ) {
-          event.preventDefault()
-          return
-        }
+      // 法语键盘的 Digit6 会产生减号，搜索页按录制时的物理键分发，插件仍沿用原行为。
+      const hasActivePlugin = pluginManager.getCurrentPluginPath() !== null
+      const physicalDigit = hasActivePlugin ? undefined : /^Digit([1-9])$/.exec(input.code)?.[1]
+      if (physicalDigit && (input.isComposing || input.key === 'AltGraph')) return
+      const digit =
+        !input.shift && [input.control, input.alt, input.meta].filter(Boolean).length === 1
+          ? physicalDigit
+          : undefined
+      // 保留真正的缩放快捷键拦截，包括 Ctrl+0 和小键盘减号。
+      if (
+        (input.control || input.meta) &&
+        !digit &&
+        ['=', '+', '-', '_', '0'].includes(input.key)
+      ) {
+        event.preventDefault()
+        return
       }
 
+      // 弹窗编辑按键由页面处理，不能提前执行用户绑定的搜索快捷键。
+      if (floatingDialog.isOpen()) return
       // 快捷键只在按下时触发。
       if (input.type === 'keyDown') {
         if (
@@ -724,8 +765,7 @@ class WindowManager {
         }
 
         // 搜索页优先分发已配置的应用快捷键，插件运行期间仅处理内置快捷键。
-        const hasActivePlugin = pluginManager.getCurrentPluginPath() !== null
-        const shortcut = this.buildShortcutString(input)
+        const shortcut = this.buildShortcutString(digit ? { ...input, key: digit } : input)
         const target = hasActivePlugin ? undefined : this.appShortcuts.get(shortcut)
         if (target) {
           console.log(`应用快捷键触发: ${shortcut} -> ${target}`)
@@ -785,10 +825,15 @@ class WindowManager {
       }
     })
 
-    // Linux 毛玻璃的定位跟随在渲染层用 rAF 完成，这里不再依赖 move 事件。
+    /**
+     * 在宿主失焦时结束拖动，并按平台和焦点保护策略处理隐藏。
+     * @returns 无返回值。
+     */
     host.on('blur', () => {
-      if (this.mainWindow !== host || this.isPreparingMacSpace || this.isBlurHideSuppressed())
-        return
+      if (this.mainWindow !== host) return
+      // 尺寸锁随拖动结束，即使本次失焦受到隐藏保护。
+      this.setWindowSizeLock(false)
+      if (this.isPreparingMacSpace || this.isBlurHideSuppressed()) return
       // 主动收起后补发的 Windows blur 不应触发防止托盘回弹的冷却。
       if (platform.isWindows && !host.isVisible()) return
       const activation = this.windowsHotkeyFocus
@@ -810,6 +855,7 @@ class WindowManager {
                 this.isWindowsForeground(host)
               ) {
                 host.focus()
+                this.scheduleFloatingBallRaise(host)
               }
             })
           }
@@ -848,7 +894,11 @@ class WindowManager {
       this.startMouseStateTracking()
     }
 
-    this.mainWindow.on('show', () => {
+    /**
+     * 恢复主窗口输入焦点，并在宿主显示后安排插件重绘与悬浮球重排。
+     * @returns 无返回值。
+     */
+    const restoreFocusOnShow = (): void => {
       // Space 迁移中的透明显示只用于登记窗口归属，避免提前聚焦搜索框或插件。
       if (this.isPreparingMacSpace) return
 
@@ -856,25 +906,35 @@ class WindowManager {
       this.isRestoringFocus = true
       const savedFocusTarget = this.lastFocusTarget
 
-      // 恢复上次的焦点状态
       // 加载中的插件尚无视图可聚焦，先让宿主接收关闭等键盘操作。
-      if (
-        savedFocusTarget === 'mainWindow' ||
-        savedFocusTarget === null ||
-        pluginManager.getCurrentPluginView() === null
-      ) {
-        this.restoreMainWindowInputFocus()
-      } else {
-        // 如果有插件在显示（且上次不是主窗口），聚焦插件
+      const focusPlugin =
+        savedFocusTarget === 'plugin' && pluginManager.getCurrentPluginView() !== null
+      if (focusPlugin) {
         pluginManager.focusPluginView()
-        // 修复部分 Windows 系统窗口隐藏再显示后插件白屏：
-        // 延迟到下一 tick 执行，避免与窗口 show 动画在同一 vsync 合并导致重绘失效
-        setImmediate(() => pluginManager.forceRepaintCurrentView())
+      } else {
+        this.restoreMainWindowInputFocus()
       }
 
-      // 恢复完成，清除标志位
       this.isRestoringFocus = false
-    })
+      this.scheduleFloatingBallRaise(host, focusPlugin)
+    }
+    host.on('show', restoreFocusOnShow)
+    /**
+     * 在可见宿主从浮层或其他窗口取回焦点时重新安排悬浮球层级。
+     * @returns 无返回值。
+     */
+    const raiseFloatingBallOnFocus = (): void => {
+      // 忽略已失效的宿主，以及 macOS 迁移 Space 的中间阶段。
+      if (
+        this.isPreparingMacSpace ||
+        this.mainWindow !== host ||
+        host.isDestroyed() ||
+        !host.isVisible()
+      )
+        return
+      this.scheduleFloatingBallRaise(host)
+    }
+    host.on('focus', raiseFloatingBallOnFocus)
 
     // 阻止窗口被销毁（Command+W 时隐藏而不是关闭）
     this.mainWindow.on('close', (event) => {
@@ -1040,6 +1100,46 @@ class WindowManager {
   }
 
   /**
+   * 合并同次宿主显示和激活的请求，在原生材质同步与插件重绘后重排悬浮球。
+   * @param window 发出显示或激活请求的主窗口。
+   * @param repaintPlugin 是否需要在显示动画后的下一轮重绘当前插件。
+   * @returns 无返回值。
+   */
+  private scheduleFloatingBallRaise(window: BrowserWindow, repaintPlugin = false): void {
+    const pending = this.pendingFloatingBallRaise
+    if (pending?.window === window) {
+      pending.repaintPlugin ||= repaintPlugin
+      return
+    }
+    if (pending) clearImmediate(pending.immediate)
+
+    /**
+     * 在宿主窗口完成显示和激活后，同步插件画面及悬浮球层级。
+     * @returns 无返回值。
+     */
+    const finishShow = (): void => {
+      const request = this.pendingFloatingBallRaise
+      if (request?.window !== window) return
+      if (this.mainWindow !== window || window.isDestroyed() || !window.isVisible()) {
+        this.pendingFloatingBallRaise = undefined
+        return
+      }
+
+      // 重绘会把视图边界还原排入下一轮，随后再重排悬浮球。
+      if (request.repaintPlugin) {
+        request.repaintPlugin = false
+        pluginManager.forceRepaintCurrentView()
+        if (this.pendingFloatingBallRaise === request) request.immediate = setImmediate(finishShow)
+        return
+      }
+
+      this.pendingFloatingBallRaise = undefined
+      this.host?.raiseFloatingBallAboveMainWindow(window)
+    }
+    this.pendingFloatingBallRaise = { window, repaintPlugin, immediate: setImmediate(finishShow) }
+  }
+
+  /**
    * 显示并聚焦主窗口，macOS 在每次呼出前登记当前 Space 且不激活应用。
    * @param doubleTap 是否由双击修饰键触发唤出。
    * @returns 无返回值。
@@ -1066,6 +1166,7 @@ class WindowManager {
       }
       if (this.mainWindow && !this.mainWindow.isDestroyed()) {
         this.mainWindow.show()
+        this.scheduleFloatingBallRaise(this.mainWindow)
       } else {
         this.isRestoringFocus = false
       }
@@ -1075,10 +1176,12 @@ class WindowManager {
     // Windows 新一轮显示前清除上一次尚未完成的点击。
     if (platform.isWindows) this.cancelSummonBlur()
 
-    // Windows / Linux：显示后重申层级并聚焦。
-    this.mainWindow.show()
-    this.mainWindow.setAlwaysOnTop(true)
-    this.mainWindow.focus()
+    // Windows / Linux：显示后重申层级并聚焦，再安排悬浮球在同级窗口中重排。
+    const window = this.mainWindow
+    window.show()
+    window.setAlwaysOnTop(true)
+    window.focus()
+    this.scheduleFloatingBallRaise(window)
   }
 
   /**
@@ -1150,6 +1253,8 @@ class WindowManager {
       // 原生过程可能派发窗口事件，先确认本次请求和宿主仍有效。
       if (this.windowsHotkeyFocus !== activation || window.isDestroyed() || !window.isVisible())
         return
+      // 原生激活（包括延迟重试）也可能把主窗口移到同级窗口顶部。
+      this.scheduleFloatingBallRaise(window)
       if (!this.isWindowsForeground(window)) {
         if (show) {
           // Windows 可能还在处理显示消息，按同一 HWND 复查并补激活一次。
@@ -1278,6 +1383,11 @@ class WindowManager {
    * @throws Electron 无法调整窗口边界时抛出原错误。
    */
   public setWindowSizeLock(lock: boolean): void {
+    // 忽略隐藏后才到达的拖动消息，保留隐藏窗口的边界。
+    if (!this.mainWindow || this.mainWindow.isDestroyed() || !this.mainWindow.isVisible()) {
+      this.placement.clearSizeLock()
+      return
+    }
     this.placement.setSizeLock(lock)
   }
 
@@ -1445,6 +1555,8 @@ class WindowManager {
   public hideWindow(_restoreFocus: boolean = true): void {
     console.log('[Window] 隐藏窗口', _restoreFocus)
 
+    // 收起前结束拖动，避免隐藏后仍被遗留的尺寸锁拦住布局更新。
+    this.placement.clearSizeLock()
     this.wakeRequest++
     this.pendingSearchInput = undefined
     this.cancelWindowsHotkeyFocus()
@@ -1681,7 +1793,7 @@ class WindowManager {
   }
 
   /**
-   * 读取当前正在使用的主窗口呼出快捷键。
+   * 读取界面显示的主窗口呼出快捷键。
    * @returns 内部格式的快捷键。
    */
   public getCurrentShortcut(): string {
@@ -1780,6 +1892,8 @@ class WindowManager {
     if (this.isMainWindowSleeping()) await this.ensureMainWindowReady()
     if (!this.mainWindow) return
 
+    // 设置插件启动时可能立即展开，在发起启动前解除搜索栏的拖动锁。
+    this.placement.clearSizeLock()
     // 如果当前有插件在显示，先隐藏插件
     if (pluginManager.getCurrentPluginPath() !== null) {
       console.log('[Window] 检测到插件正在显示，先隐藏插件')
@@ -2089,11 +2203,39 @@ class WindowManager {
   }
 
   /**
-   * 注册应用快捷键
+   * 汇总已被应用、全局和主窗口唤起快捷键占用的列表数字键。
+   * @param globalShortcuts 已完成注册的全局快捷键名称。
+   * @returns 按修饰键分组的数字，不包含快捷键绑定的目标指令。
+   */
+  public getReservedQuickLaunchDigits(
+    globalShortcuts: Iterable<string>
+  ): ReservedQuickLaunchDigits {
+    const digits: ReservedQuickLaunchDigits = { ctrl: [], alt: [], meta: [] }
+    // 同一组合可能同时存在于多个注册表，注销其中一个时仍需保留其余绑定。
+    const shortcuts = new Set([
+      this.shortcut.getRegisteredShortcut(),
+      ...this.appShortcuts.keys(),
+      ...globalShortcuts
+    ])
+    for (const shortcut of shortcuts) {
+      const match = /^(Ctrl|Alt|Option|Command)\+([1-9])$/.exec(shortcut)
+      if (!match) continue
+      const modifier = match[1] === 'Ctrl' ? 'ctrl' : match[1] === 'Command' ? 'meta' : 'alt'
+      digits[modifier].push(Number(match[2]))
+    }
+    return digits
+  }
+
+  /**
+   * 注册应用快捷键。
+   * @param shortcut 内部格式的快捷键。
+   * @param target 快捷键对应的目标指令。
+   * @returns 是否成功写入应用快捷键映射表。
    */
   public registerAppShortcut(shortcut: string, target: string): boolean {
     try {
-      this.appShortcuts.set(shortcut, target)
+      // 旧配置和新录制共用按键事件生成的查找键。
+      this.appShortcuts.set(normalizeShortcutModifiers(shortcut, process.platform), target)
       console.log(`成功注册应用快捷键: ${shortcut} -> ${target}`)
       return true
     } catch (error) {
@@ -2103,10 +2245,13 @@ class WindowManager {
   }
 
   /**
-   * 注销应用快捷键
+   * 注销应用快捷键。
+   * @param shortcut 新录制或已保存的快捷键。
+   * @returns 无返回值。
    */
   public unregisterAppShortcut(shortcut: string): void {
-    this.appShortcuts.delete(shortcut)
+    // 设置页可能仍传入旧配置中的 Option 名称。
+    this.appShortcuts.delete(normalizeShortcutModifiers(shortcut, process.platform))
     console.log(`成功注销应用快捷键: ${shortcut}`)
   }
 

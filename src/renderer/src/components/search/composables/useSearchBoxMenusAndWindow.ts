@@ -41,8 +41,59 @@ export function useSearchBoxMenusAndWindow(
   let dragSequence = 0
   let offsetX = 0
   let offsetY = 0
+  let dragRafId: number | null = null
+  let pendingDragPosition: { x: number; y: number } | null = null
+  let lastSentDragPosition: { x: number; y: number } | null = null
   let cleanupContextMenuListener: (() => void) | undefined
   let cleanupAiStatusListener: (() => void) | undefined
+
+  /**
+   * 取消尚未执行的拖动帧回调并清理坐标节流缓存。
+   * @returns 无返回值。
+   */
+  function clearDragThrottle(): void {
+    if (dragRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(dragRafId)
+    }
+    dragRafId = null
+    pendingDragPosition = null
+    lastSentDragPosition = null
+  }
+
+  /**
+   * 提交最后一次移动，供首帧、动画帧和正常松手共用。
+   * @returns 无返回值。
+   */
+  function flushDragPosition(): void {
+    const next = pendingDragPosition
+    pendingDragPosition = null
+    // 取消拖动后不再移动窗口，指针回到上次位置时也不重复发送。
+    if (!isDragging || !next) return
+    if (lastSentDragPosition?.x === next.x && lastSentDragPosition.y === next.y) return
+    lastSentDragPosition = next
+    window.ztools.setWindowPosition(next.x, next.y)
+  }
+
+  /**
+   * 首次移动立即发送，帧内只保留最后一次移动以减少高频 IPC。
+   * @param x 目标窗口横坐标。
+   * @param y 目标窗口纵坐标。
+   * @returns 无返回值。
+   */
+  function scheduleWindowDragPosition(x: number, y: number): void {
+    pendingDragPosition = { x: Math.round(x), y: Math.round(y) }
+    if (dragRafId !== null) return
+
+    // 第一帧跟随指针，后续移动由帧回调合并。
+    if (!lastSentDragPosition || typeof requestAnimationFrame !== 'function') {
+      flushDragPosition()
+      return
+    }
+    dragRafId = requestAnimationFrame(() => {
+      dragRafId = null
+      flushDragPosition()
+    })
+  }
 
   /**
    * 生成主程序更新提示按钮的悬停说明文案。
@@ -69,7 +120,7 @@ export function useSearchBoxMenusAndWindow(
       return
     }
     if (!isDragging) return
-    window.ztools.setWindowPosition(event.screenX - offsetX, event.screenY - offsetY)
+    scheduleWindowDragPosition(event.screenX - offsetX, event.screenY - offsetY)
   }
 
   /**
@@ -79,7 +130,12 @@ export function useSearchBoxMenusAndWindow(
    */
   function onDragEnd(event: MouseEvent): void {
     if (!isDragging && !dragReady) return
-    cancelDrag()
+    // 正常松手先提交最后一帧再释放尺寸锁，失焦或取消仍直接丢弃待发坐标。
+    try {
+      flushDragPosition()
+    } finally {
+      cancelDrag()
+    }
 
     // 避免从原生文本选择和右侧操作栏抢走焦点。
     const target = event.target as HTMLElement
@@ -89,17 +145,29 @@ export function useSearchBoxMenusAndWindow(
   }
 
   /**
-   * 取消拖动准备或活动拖动，释放文档监听和已持有的窗口尺寸锁。
+   * 在文档隐藏时结束拖动，避免窗口收起后漏收鼠标松键事件。
+   * @returns 无返回值。
+   */
+  function onDragVisibilityChange(): void {
+    if (document.hidden) cancelDrag()
+  }
+
+  /**
+   * 取消拖动准备或活动拖动，释放拖动监听和已持有的窗口尺寸锁。
    * @returns 无返回值。
    */
   function cancelDrag(): void {
     const wasDragging = isDragging
-    // 让尚未返回的窗口坐标查询失效。
+    // 让尚未返回的窗口坐标查询失效，并清理拖动节流帧。
     isDragging = false
     dragReady = false
     dragSequence++
+    clearDragThrottle()
     document.removeEventListener('mousemove', onDragMove)
     document.removeEventListener('mouseup', onDragEnd)
+    document.removeEventListener('pointercancel', cancelDrag)
+    document.removeEventListener('visibilitychange', onDragVisibilityChange)
+    window.removeEventListener('blur', cancelDrag)
     if (wasDragging) window.ztools.setWindowSizeLock(false)
   }
 
@@ -113,11 +181,14 @@ export function useSearchBoxMenusAndWindow(
     const target = event.target as HTMLElement
     if (target === inputRef.value || target.closest('.search-actions')) return
 
-    // 同步注册监听器，防止鼠标在坐标查询期间松开。
+    // 同步注册监听器，覆盖坐标查询期间的松键、失焦和隐藏。
     const sequence = ++dragSequence
     dragReady = true
     document.addEventListener('mousemove', onDragMove)
     document.addEventListener('mouseup', onDragEnd)
+    document.addEventListener('pointercancel', cancelDrag)
+    document.addEventListener('visibilitychange', onDragVisibilityChange)
+    window.addEventListener('blur', cancelDrag)
 
     try {
       const { x, y } = await window.ztools.getWindowPosition()
@@ -186,8 +257,10 @@ export function useSearchBoxMenusAndWindow(
       }
     } else if (command === 'kill-plugin') {
       try {
-        // 调用新接口：终止插件并返回搜索页面
-        const result = await window.ztools.killPluginAndReturn(windowStore.currentPlugin!.path)
+        // 调用新接口：仅终止主窗口当前插件并返回搜索页面
+        const result = await window.ztools.killPluginAndReturn(windowStore.currentPlugin!.path, {
+          mainWindowOnly: true
+        })
         if (!result.success) {
           showErrorToast(`终止插件失败: ${result.error}`)
         }
@@ -393,7 +466,7 @@ export function useSearchBoxMenusAndWindow(
     cleanupContextMenuListener = window.ztools.onContextMenuCommand(handleContextMenuCommand)
   })
   onScopeDispose(() => {
-    // 即使在鼠标松开前卸载，也必须释放文档监听及窗口尺寸锁。
+    // 即使在鼠标松开前卸载，也必须释放拖动监听及窗口尺寸锁。
     if (dragReady || isDragging) cancelDrag()
     cleanupContextMenuListener?.()
     cleanupAiStatusListener?.()

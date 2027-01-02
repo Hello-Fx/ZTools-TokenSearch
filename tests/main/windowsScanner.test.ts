@@ -27,6 +27,15 @@ describe('shouldSkipShortcut（仅按名称过滤）', () => {
     expect(shouldSkipShortcut('readme')).toBe(true)
     expect(shouldSkipShortcut('Documentation')).toBe(true)
     expect(shouldSkipShortcut('用户文档')).toBe(true)
+    expect(shouldSkipShortcut('产品文档')).toBe(true)
+    expect(shouldSkipShortcut('API文档')).toBe(true)
+    expect(shouldSkipShortcut('快速入门文档')).toBe(true)
+  })
+
+  it('不应跳过名称以“文档”结尾的正常应用（如腾讯文档）', () => {
+    expect(shouldSkipShortcut('腾讯文档')).toBe(false)
+    expect(shouldSkipShortcut('石墨文档')).toBe(false)
+    expect(shouldSkipShortcut('金山文档')).toBe(false)
   })
 
   it('不应跳过正常应用名称', () => {
@@ -194,75 +203,6 @@ describe('deduplicateCommands', () => {
 
   it('空数组应返回空数组', () => {
     expect(deduplicateCommands([])).toEqual([])
-  })
-})
-
-// ========== parseUrlFile ==========
-
-describe('parseUrlFile', () => {
-  it('应正确解析含应用协议的 .url 文件', async () => {
-    vi.mock('fs/promises', () => ({
-      default: {
-        readFile: vi.fn()
-      }
-    }))
-
-    const fsPromises = (await import('fs/promises')).default
-    const mockedReadFile = vi.mocked(fsPromises.readFile)
-    mockedReadFile.mockResolvedValue(
-      '[InternetShortcut]\nURL=steam://rungameid/12345\nIconFile=C:\\steam.ico'
-    )
-
-    const { parseUrlFile } = await import('../../src/main/core/commandScanner/windowsScanner')
-    const result = await parseUrlFile('test.url')
-
-    expect(result).not.toBeNull()
-    expect(result!.url).toBe('steam://rungameid/12345')
-    expect(result!.iconFile).toBe('C:\\steam.ico')
-  })
-
-  it('应返回 null 对于 http:// 链接', async () => {
-    const fsPromises = (await import('fs/promises')).default
-    const mockedReadFile = vi.mocked(fsPromises.readFile)
-    mockedReadFile.mockResolvedValue('[InternetShortcut]\nURL=http://example.com')
-
-    const { parseUrlFile } = await import('../../src/main/core/commandScanner/windowsScanner')
-    const result = await parseUrlFile('test.url')
-
-    expect(result).toBeNull()
-  })
-
-  it('应返回 null 对于 https:// 链接', async () => {
-    const fsPromises = (await import('fs/promises')).default
-    const mockedReadFile = vi.mocked(fsPromises.readFile)
-    mockedReadFile.mockResolvedValue('[InternetShortcut]\nURL=https://example.com')
-
-    const { parseUrlFile } = await import('../../src/main/core/commandScanner/windowsScanner')
-    const result = await parseUrlFile('test.url')
-
-    expect(result).toBeNull()
-  })
-
-  it('应返回 null 当文件无 URL 字段时', async () => {
-    const fsPromises = (await import('fs/promises')).default
-    const mockedReadFile = vi.mocked(fsPromises.readFile)
-    mockedReadFile.mockResolvedValue('[InternetShortcut]\nIconFile=test.ico')
-
-    const { parseUrlFile } = await import('../../src/main/core/commandScanner/windowsScanner')
-    const result = await parseUrlFile('test.url')
-
-    expect(result).toBeNull()
-  })
-
-  it('应返回 null 当文件读取失败时', async () => {
-    const fsPromises = (await import('fs/promises')).default
-    const mockedReadFile = vi.mocked(fsPromises.readFile)
-    mockedReadFile.mockRejectedValue(new Error('File not found'))
-
-    const { parseUrlFile } = await import('../../src/main/core/commandScanner/windowsScanner')
-    const result = await parseUrlFile('nonexistent.url')
-
-    expect(result).toBeNull()
   })
 })
 

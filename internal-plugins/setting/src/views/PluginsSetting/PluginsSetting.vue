@@ -19,7 +19,7 @@ import {
 } from '@ui'
 import { Puzzle, Search } from 'lucide-vue-next'
 import { computed, onMounted, ref, watch } from 'vue'
-import { useToast } from '@/components'
+import { PluginPlatforms, normalizePluginPlatforms, useToast } from '@/components'
 import type { PluginUninstallOptions } from '@/components'
 import { PluginDetail, NpmInstallPanel } from './components'
 import { compareVersions, weightedSearch } from '@/utils'
@@ -1036,7 +1036,7 @@ async function handleInstallFromNpm(data: {
 
             <template #title>
               <div
-                class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-[13.5px] leading-[1.35] font-semibold text-[var(--z-fg)]"
+                class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-[14px] leading-[1.35] font-semibold text-[var(--z-fg)]"
               >
                 <span class="min-w-0 truncate">{{ plugin.title || plugin.name }}</span>
                 <ZBadge v-if="plugin.isDevelopment" tone="warning" size="xs" shape="tag">
@@ -1069,6 +1069,12 @@ async function handleInstallFromNpm(data: {
               <p class="m-0 truncate text-[12px] leading-[1.45] text-[var(--z-fg-secondary)]">
                 {{ plugin.description || '暂无描述' }}
               </p>
+              <PluginPlatforms
+                v-if="normalizePluginPlatforms(plugin.platform)"
+                :platforms="plugin.platform"
+                variant="list"
+                class="mt-1"
+              />
             </template>
 
             <div class="flex shrink-0 items-center gap-1">

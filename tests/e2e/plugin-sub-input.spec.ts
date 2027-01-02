@@ -162,20 +162,25 @@ refresh()
 }
 
 /**
- * 通过全局快捷键共用的指令执行入口启动插件，避免依赖系统按键权限。
+ * 通过宿主指令入口以指定来源启动插件，避免依赖系统按键权限。
  * @param host 当前隔离宿主。
  * @param plugin 目标插件。
+ * @param source 本次模拟的启动来源。
  * @returns 宿主接受启动请求后的 Promise。
  */
-async function launchShortcut(host: SearchHost, plugin: SearchPlugin): Promise<void> {
+async function launchPlugin(
+  host: SearchHost,
+  plugin: SearchPlugin,
+  source: 'global-shortcut' | 'search' = 'global-shortcut'
+): Promise<void> {
   const result = await host.page.evaluate(
-    (target) =>
+    ({ target, source }) =>
       window.ztools.commands.execute({
         target,
-        source: 'global-shortcut',
-        context: { searchQuery: '' }
+        source,
+        context: { searchQuery: '', pastedImage: null, pastedFiles: null, pastedText: null }
       }),
-    plugin.name
+    { target: plugin.name, source }
   )
   expect(result).toMatchObject({ success: true })
 }
@@ -227,7 +232,7 @@ async function hideHost(host: SearchHost): Promise<void> {
  */
 async function enterSearchPlugin(host: SearchHost, plugin: SearchPlugin): Promise<void> {
   const previous = await readSearchState(host, plugin)
-  await launchShortcut(host, plugin)
+  await launchPlugin(host, plugin)
   await expect
     .poll(() => readSearchState(host, plugin))
     .toMatchObject({
@@ -272,6 +277,15 @@ test('自动分离时保留插件在标题栏加载前发出的搜索框聚焦�
 
     await enterSearchPlugin(host, plugin)
     await expect.poll(() => readSearchState(host, plugin)).toMatchObject({ focusRequests: 1 })
+    // 标题栏导航尚未开始，正文仍应收到每次赋值，标题栏只恢复最后一份状态。
+    await host.app.evaluate(async ({ webContents }, url) => {
+      const contents = webContents.getAllWebContents().find((item) => item.getURL() === url)!
+      await contents.executeJavaScript("ztools.setSubInputValue('banana')")
+      await contents.executeJavaScript("ztools.setSubInputValue('app')")
+    }, plugin.url)
+    await expect
+      .poll(() => readSearchState(host, plugin))
+      .toMatchObject({ changes: ['', 'banana', 'app'] })
     await probe.evaluate((state) => state.releaseTitlebar())
     await expect
       .poll(() => host.app.windows().some((page) => page.url().includes('/detached-titlebar.html')))
@@ -301,10 +315,159 @@ test('自动分离时保留插件在标题栏加载前发出的搜索框聚焦�
     }
 
     // 输入不经过点击或 locator 自动聚焦，确保宿主已经把搜索框设为输入目标。
-    await titlebar.keyboard.type('apple')
+    await expect(input).toHaveValue('app')
+    await expect(input).toHaveAttribute('placeholder', '搜索记录...')
+    await titlebar.keyboard.press('End')
+    await titlebar.keyboard.type('le')
     await expect(input).toHaveValue('apple')
-    await expect.poll(() => readSearchState(host, plugin)).toMatchObject({ body: 'apple' })
+    await expect
+      .poll(() => readSearchState(host, plugin))
+      .toMatchObject({ body: 'apple', changes: ['', 'banana', 'app', 'appl', 'apple'] })
     expect(await probe.evaluate((state) => state.focusCalls.at(-1))).toBe(titlebarId)
+
+    // 后续导航不能用初始值覆盖用户输入，也不能重复触发插件回调。
+    await titlebar.reload()
+    await expect(input).toHaveValue('apple')
+    await expect(input).toHaveAttribute('placeholder', '搜索记录...')
+    expect((await readSearchState(host, plugin))?.changes).toEqual([
+      '',
+      'banana',
+      'app',
+      'appl',
+      'apple'
+    ])
+  } finally {
+    await host.close()
+  }
+})
+
+test('手动分离后正文的快捷键和搜索写入不影响主窗口另一插件', async () => {
+  const host = await createSearchHost()
+  try {
+    const { app, page } = host
+    const main = await app.browserWindow(page)
+    const first = await host.addPlugin('input-first')
+    const second = await host.addPlugin('input-second')
+    await enterSearchPlugin(host, first)
+    const opened = app.waitForEvent('window')
+    expect(await page.evaluate(() => window.ztools.detachPlugin())).toMatchObject({ success: true })
+    const titlebar = await opened
+    await expect(titlebar.locator('.search-input')).toBeVisible()
+    const detached = await app.browserWindow(titlebar)
+    await app.evaluate(({ app }) => app.emit('second-instance', {}, [], '', {}))
+    await expect.poll(() => main.evaluate((w) => w.isVisible())).toBe(true)
+    await enterSearchPlugin(host, second)
+    await page.locator('.search-input').fill('apple')
+    await expect.poll(() => readSearchState(host, second)).toMatchObject({ body: 'apple' })
+
+    // A 主动改值时只更新自己的标题栏和正文；B 真正分离后才能看出其缓存有无被覆盖。
+    await detached.evaluate(async (w) => {
+      const view = w.contentView.children[0] as Electron.WebContentsView
+      await view.webContents.executeJavaScript("ztools.setSubInputValue('banana')")
+    })
+    await expect(titlebar.locator('.search-input')).toHaveValue('banana')
+    await expect.poll(() => readSearchState(host, first)).toMatchObject({ body: 'banana' })
+    await expect(page.locator('.search-input')).toHaveValue('apple')
+
+    // 从已迁移的 WebContents 送入按键，等待插件页面收到按键，避免未触发监听时误判通过。
+    await detached.evaluate(async (w) => {
+      const contents = (w.contentView.children[0] as Electron.WebContentsView).webContents
+      w.focus()
+      contents.focus()
+      await contents.executeJavaScript(
+        `window.received = []; window.addEventListener('keydown', e => window.received.push(e.key.toLowerCase()))`
+      )
+      for (const keyCode of ['D', 'Q', 'Escape']) {
+        for (const type of ['keyDown', 'keyUp'] as const)
+          contents.sendInputEvent({
+            type,
+            keyCode,
+            modifiers: keyCode === 'Escape' ? [] : ['control']
+          })
+      }
+    })
+    await expect
+      .poll(() =>
+        detached.evaluate((w) =>
+          (w.contentView.children[0] as Electron.WebContentsView).webContents.executeJavaScript(
+            'window.received'
+          )
+        )
+      )
+      .toEqual(['d', 'q', 'escape'])
+    await expect
+      .poll(() =>
+        main.evaluate((w) =>
+          (w.contentView.children[0] as Electron.WebContentsView)?.webContents.getURL()
+        )
+      )
+      .toBe(second.url)
+    const next = app.waitForEvent('window')
+    expect(await page.evaluate(() => window.ztools.detachPlugin())).toMatchObject({ success: true })
+    await expect((await next).locator('.search-input')).toHaveValue('apple')
+    expect((await readSearchState(host, second))?.body).toBe('apple')
+  } finally {
+    await host.close()
+  }
+})
+
+test('分离宿主初始化失败后原正文可继续搜索和重试，只有成功才触发分离事件', async () => {
+  const host = await createSearchHost()
+  try {
+    const { app, page } = host
+    const main = await app.browserWindow(page)
+    const plugin = await host.addPlugin('retry-detach')
+    await enterSearchPlugin(host, plugin)
+    const input = page.locator('.search-input')
+    await input.fill('apple')
+    await expect.poll(() => readSearchState(host, plugin)).toMatchObject({ body: 'apple' })
+    const original = await main.evaluate(async (w) => {
+      const view = w.contentView.children[0] as Electron.WebContentsView
+      await view.webContents.executeJavaScript(
+        'window.detaches = 0; ztools.onPluginDetach(() => window.detaches++)'
+      )
+      return { id: view.webContents.id, bounds: view.getBounds() }
+    })
+
+    // 只阻断下个宿主同步启动标题栏的步骤，验证真实窗口、映射和正文的回滚。
+    const failure = await app.evaluateHandle(({ app }) => {
+      const state = { closed: false }
+      app.once('browser-window-created', (_, win) => {
+        win.once('closed', () => {
+          state.closed = true
+        })
+        win.loadURL = () => {
+          throw new Error('模拟标题栏启动失败')
+        }
+      })
+      return state
+    })
+    expect(await page.evaluate(() => window.ztools.detachPlugin())).toMatchObject({
+      success: false
+    })
+    await expect.poll(() => failure.evaluate((state) => state.closed)).toBe(true)
+    expect(
+      await main.evaluate((w) => {
+        const view = w.contentView.children[0] as Electron.WebContentsView
+        return { id: view.webContents.id, bounds: view.getBounds(), visible: w.isVisible() }
+      })
+    ).toEqual({ ...original, visible: true })
+    await expect(input).toHaveValue('apple')
+    await input.fill('banana')
+    await expect.poll(() => readSearchState(host, plugin)).toMatchObject({ body: 'banana' })
+
+    // 不重启插件，第二次分离应沿用原实例、最新输入，并且仅有一次分离通知。
+    const opened = app.waitForEvent('window')
+    expect(await page.evaluate(() => window.ztools.detachPlugin())).toMatchObject({ success: true })
+    await expect((await opened).locator('.search-input')).toHaveValue('banana')
+    await expect
+      .poll(() =>
+        app.evaluate(
+          ({ webContents }, id) => webContents.fromId(id)?.executeJavaScript('window.detaches'),
+          original.id
+        )
+      )
+      .toBe(1)
   } finally {
     await host.close()
   }
@@ -315,7 +478,7 @@ test('快捷键从隐藏状态重入时同步清空搜索并刷新列表，保�
   try {
     const plugin = await host.addPlugin('search-reentry')
     const input = host.page.locator('.search-input')
-    await launchShortcut(host, plugin)
+    await launchPlugin(host, plugin)
     await expect
       .poll(() => readSearchState(host, plugin))
       .toMatchObject({
@@ -336,7 +499,7 @@ test('快捷键从隐藏状态重入时同步清空搜索并刷新列表，保�
           body: keyword === 'apple' ? 'apple' : '没有匹配记录'
         })
       await hideHost(host)
-      await launchShortcut(host, plugin)
+      await launchPlugin(host, plugin)
       await expect(input).toHaveValue('')
       await expect(input).toBeFocused()
       await expect
@@ -387,13 +550,13 @@ test('首次进入插件时可从空搜索框的占位文字处拖动主窗口',
   }
 })
 
-test('前台重复快捷键保留搜索状态，切换插件不向旧插件发送空搜索', async () => {
+test('前台重复选择同一搜索结果保留状态，切换插件不向旧插件发送空搜索', async () => {
   const host = await createSearchHost()
   try {
     const first = await host.addPlugin('search-first')
     const second = await host.addPlugin('search-second')
     const input = host.page.locator('.search-input')
-    await launchShortcut(host, first)
+    await launchPlugin(host, first, 'search')
     await expect
       .poll(() => readSearchState(host, first))
       .toMatchObject({
@@ -410,12 +573,12 @@ test('前台重复快捷键保留搜索状态，切换插件不向旧插件发�
     const before = await readSearchState(host, first)
 
     // 前台重复启动保持宿主搜索词、插件状态和实例，不能重复进入或重置过滤条件。
-    await launchShortcut(host, first)
+    await launchPlugin(host, first, 'search')
     await expect(input).toHaveValue('apple')
     expect(await readSearchState(host, first)).toEqual(before)
 
     // 切换到另一个插件时，清空宿主输入不能被广播给仍持有搜索词的旧插件。
-    await launchShortcut(host, second)
+    await launchPlugin(host, second, 'search')
     await expect
       .poll(() => readSearchState(host, second))
       .toMatchObject({
@@ -427,13 +590,43 @@ test('前台重复快捷键保留搜索状态，切换插件不向旧插件发�
     await expect.poll(() => readSearchState(host, first)).toEqual({ ...before, outCount: 1 })
 
     // 真正切换回缓存插件仍需进入，不能因文本功能相同误当成前台聚焦。
-    await launchShortcut(host, first)
+    await launchPlugin(host, first, 'search')
     await expect(input).toHaveValue('')
     await expect
       .poll(() => readSearchState(host, first))
       .toMatchObject({
         instance: before!.instance,
         enterCount: 2,
+        query: '',
+        body: 'apple, banana'
+      })
+  } finally {
+    await host.close()
+  }
+})
+
+test('前台重复快捷键重新进入同一插件实例并清空子输入', async () => {
+  const host = await createSearchHost()
+  try {
+    const plugin = await host.addPlugin('search-active-shortcut')
+    const input = host.page.locator('.search-input')
+    await launchPlugin(host, plugin, 'global-shortcut')
+    await expect.poll(() => readSearchState(host, plugin)).toMatchObject({ enterCount: 1 })
+    await input.fill('apple')
+    await expect
+      .poll(() => readSearchState(host, plugin))
+      .toMatchObject({ query: 'apple', body: 'apple' })
+    const before = await readSearchState(host, plugin)
+
+    // 窗口保持在前台，再次执行同一快捷键仍需交付进入事件并刷新结果。
+    await launchPlugin(host, plugin, 'global-shortcut')
+    await expect(input).toHaveValue('')
+    await expect
+      .poll(() => readSearchState(host, plugin))
+      .toMatchObject({
+        instance: before!.instance,
+        enterCount: 2,
+        outCount: before!.outCount,
         query: '',
         body: 'apple, banana'
       })
@@ -693,6 +886,205 @@ test('插件及主搜索页面的 ESC 先清空纯空白，再执行退出或隐
         )
       )
       .toBe(false)
+  } finally {
+    await host.close()
+  }
+})
+
+test.describe('Windows 连续分离插件', () => {
+  test('菜单和快捷键分离均收起主窗口，调整大小后各窗口仍显示原正文和输入状态', async () => {
+    test.skip(process.platform !== 'win32', '仅验证 Windows 的视图迁移和桌面合成')
+    test.setTimeout(60000)
+    const host = await createSearchHost()
+    try {
+      const { app, page } = host
+      const main = await app.browserWindow(page)
+      const first = await host.addPlugin('detached-first')
+      const second = await host.addPlugin('detached-second')
+      const third = await host.addPlugin('detached-third')
+      const area = await app.evaluate(({ screen }) => screen.getPrimaryDisplay().workArea)
+      // 模拟紧凑标题栏和各插件不同的历史尺寸，不触碰用户设置。
+      await page.evaluate(async () => {
+        await window.ztools.dbPut('settings-general', {
+          ...(await window.ztools.dbGet('settings-general')),
+          compactMainWindowHeader: true
+        })
+        await window.ztools.dbPut('detached-window-sizes', {
+          'detached-first': { width: 800, height: 541 },
+          'detached-second': { width: 800, height: 525 }
+        })
+      })
+
+      /**
+       * 通过真实分离入口迁移正文，检查标题栏和插件仍对应分离前的实例。
+       * @param plugin 已注册的测试插件。
+       * @param index 分离顺序，决定插件颜色和桌面露出位置。
+       * @returns 新宿主窗口标识。
+       */
+      async function detach(plugin: SearchPlugin, index: number): Promise<number> {
+        if (index > 0) {
+          await app.evaluate(({ app }) => app.emit('second-instance', {}, [], '', {}))
+          await expect.poll(() => main.evaluate((win) => win.isVisible())).toBe(true)
+        }
+        await enterSearchPlugin(host, plugin)
+        const input = page.locator('.search-input')
+        await input.fill('apple')
+        await expect.poll(() => readSearchState(host, plugin)).toMatchObject({ body: 'apple' })
+        const contentsId = await main.evaluate(async (win, color) => {
+          const view = win.contentView.children[0] as Electron.WebContentsView
+          // 只在迁移前绘制静态标记，避免检查阶段的 DOM 写入掩盖空白。
+          await view.webContents.insertCSS(`html, body { background: ${color} !important; }`)
+          return view.webContents.id
+        }, ['#ff00ff', '#00ff00', '#00ffff'][index])
+        // E2E 默认抑制失焦隐藏，稳定覆盖菜单保护吞掉 blur 的情况。不能由测试代替产品隐藏主窗。
+        let menu: Page | undefined
+        if (index === 0) {
+          const opened = app.waitForEvent('window')
+          await page.locator('.avatar-wrapper').click()
+          menu = await opened
+        }
+        const next = app.waitForEvent('window')
+        if (menu) {
+          await menu.getByText('分离到独立窗口', { exact: true }).click()
+        } else if (index === 1) {
+          await input.press('Control+d')
+        } else {
+          expect(await page.evaluate(() => window.ztools.detachPlugin())).toMatchObject({
+            success: true
+          })
+        }
+        const titlebar = await next
+        await expect.poll(() => main.evaluate((win) => win.isVisible())).toBe(false)
+        await expect(titlebar.locator('.search-input')).toHaveValue('apple')
+        const detached = await app.browserWindow(titlebar)
+        await expect
+          .poll(() =>
+            detached.evaluate((win) => {
+              const view = win.contentView.children[0] as Electron.WebContentsView | undefined
+              return { id: view?.webContents.id, throttled: view?.webContents.backgroundThrottling }
+            })
+          )
+          .toEqual({ id: contentsId, throttled: false })
+        // 每个窗口只定位一次，后续分离不得靠移动旧窗口或修改尺寸来恢复正文。
+        return detached.evaluate(
+          (win, point) => {
+            win.setPosition(point.x, point.y)
+            win.setAlwaysOnTop(true)
+            return win.id
+          },
+          { x: area.x + index * Math.floor(area.width / 3), y: area.y + 10 }
+        )
+      }
+
+      const left = await detach(first, 0)
+      const before = await readSearchState(host, first)
+      const middle = await detach(second, 1)
+      const right = await detach(third, 2)
+      /**
+       * 只返回三个窗口各自露出的正文像素是否匹配，不保存桌面或通过 capturePage 触发重绘。
+       * @returns 各窗口正文颜色均匹配后结束的 Promise。
+       */
+      async function expectBodies(): Promise<void> {
+        await expect
+          .poll(() =>
+            app.evaluate(
+              async ({ BrowserWindow, desktopCapturer, screen }, ids) => {
+                const display = screen.getPrimaryDisplay()
+                const sources = await desktopCapturer.getSources({
+                  types: ['screen'],
+                  thumbnailSize: display.size
+                })
+                const image = sources.find(
+                  (source) => source.display_id === String(display.id)
+                )?.thumbnail
+                if (!image || image.isEmpty()) return []
+                const { width, height } = image.getSize()
+                const pixels = image.toBitmap()
+                return ids.map((id, index) => {
+                  const win = BrowserWindow.fromId(id)!
+                  const area = win.getContentBounds()
+                  const body = win.contentView.children[0].getBounds()
+                  const x = Math.round(
+                    ((area.x + 100 - display.bounds.x) * width) / display.size.width
+                  )
+                  const y = Math.round(
+                    ((area.y + body.y + 120 - display.bounds.y) * height) / display.size.height
+                  )
+                  const offset = (y * width + x) * 4
+                  // Windows 原生位图使用 BGRA，容许合成或 DPI 缩放造成的轻微色差。
+                  const expected = [
+                    [255, 0, 255],
+                    [0, 255, 0],
+                    [255, 255, 0]
+                  ][index]
+                  return expected.every(
+                    (value, channel) => Math.abs(pixels[offset + channel] - value) < 40
+                  )
+                })
+              },
+              [left, middle, right]
+            )
+          )
+          .toEqual([true, true, true])
+      }
+      await expectBodies()
+      // 调整最上层窗口的高度，不应再挤掉其它窗口的插件画面。
+      await app.evaluate(({ BrowserWindow }, id) => {
+        const win = BrowserWindow.fromId(id)!
+        const { width, height } = win.getContentBounds()
+        win.setContentSize(width, height + 15)
+      }, right)
+      await expectBodies()
+      expect(await readSearchState(host, first)).toEqual(before)
+    } finally {
+      // 分离窗口和插件随隔离实例一起销毁。
+      await host.close()
+    }
+  })
+})
+
+/**
+ * 模拟系统未报告悬停能力的设备，检查鼠标移入与移出时按钮的实际底色。
+ * @param page 当前显示插件工具按钮的页面。
+ * @param names 待验证的按钮名称。
+ * @returns 按钮均完成悬停与复位检查后结束的 Promise。
+ */
+async function expectMouseHoverWithoutHoverMedia(page: Page, names: string[]): Promise<void> {
+  const session = await page.context().newCDPSession(page)
+  await session.send('Emulation.setTouchEmulationEnabled', { enabled: true })
+  await expect.poll(() => page.evaluate(() => matchMedia('(hover: hover)').matches)).toBe(false)
+  for (const name of names) {
+    const button = page.getByRole('button', { name, exact: true })
+    await button.hover()
+    // Tooltip 正常弹出不代表按钮底色生效。
+    await expect(button).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+    if (name === '关闭') await expect(button).toHaveCSS('color', 'rgb(255, 255, 255)')
+    await page.mouse.move(0, 0)
+    await expect(button).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+  }
+}
+
+test('Windows 主窗口和独立标题栏在系统未报告悬停能力时仍响应鼠标移入和移出', async () => {
+  test.skip(process.platform !== 'win32', '覆盖 Windows 主窗口和独立标题栏')
+  const host = await createSearchHost()
+  try {
+    const plugin = await host.addPlugin('detached-hover')
+    await enterSearchPlugin(host, plugin)
+    await expectMouseHoverWithoutHoverMedia(host.page, ['返回搜索'])
+
+    const opened = host.app.waitForEvent('window')
+    expect(await host.page.evaluate(() => window.ztools.detachPlugin())).toMatchObject({
+      success: true
+    })
+    const titlebar = await opened
+    await expectMouseHoverWithoutHoverMedia(titlebar, [
+      '插件设置',
+      '置顶窗口',
+      '开发者工具',
+      '最小化',
+      '最大化',
+      '关闭'
+    ])
   } finally {
     await host.close()
   }

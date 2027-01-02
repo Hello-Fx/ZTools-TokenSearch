@@ -1,6 +1,7 @@
 <template>
   <BaseDialog
     :visible="visible"
+    :force-in-page="isLinux"
     title="ZTools 账号注册/登录"
     subtitle="同步数据、插件评论和个人配置"
     max-width="410px"
@@ -20,7 +21,7 @@
 
     <form id="ztools-account-login-form" class="grid gap-3.5" @submit.prevent="handleSubmit">
       <div class="grid gap-1.5">
-        <label :for="usernameId" class="text-[12.5px] font-medium text-[var(--z-fg-secondary)]">
+        <label :for="usernameId" class="text-[13px] font-medium text-[var(--z-fg-secondary)]">
           用户名
         </label>
         <ZInput
@@ -33,7 +34,7 @@
         />
       </div>
       <div class="grid gap-1.5">
-        <label :for="passwordId" class="text-[12.5px] font-medium text-[var(--z-fg-secondary)]">
+        <label :for="passwordId" class="text-[13px] font-medium text-[var(--z-fg-secondary)]">
           密码
         </label>
         <ZInput
@@ -141,6 +142,8 @@ const emit = defineEmits<{
   (e: 'cancel'): void
 }>()
 
+// Linux 隐藏主窗时会销毁原生模态子窗，登录留在页内才能继续 OAuth 轮询并保留失败重试状态。
+const isLinux = window.ztools.isLinux()
 const captchaRef = ref<InstanceType<typeof AliyunCaptcha> | null>(null)
 const usernameId = useId()
 const passwordId = useId()
