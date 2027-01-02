@@ -9,6 +9,11 @@ type WindowBounds = Point & { width?: number; height?: number }
 export class WindowPlacement {
   private requestedHeight = WINDOW_DEFAULT_HEIGHT
   private layoutSize = { width: WINDOW_WIDTH, height: WINDOW_DEFAULT_HEIGHT }
+  // Windows 会把非整数 DPI 下的像素边界向外取整。按宿主保存请求与回读，休眠重建不能沿用旧值。
+  private readonly windowsLayouts = new WeakMap<
+    BrowserWindow,
+    { requested: Rectangle; reported: Rectangle }
+  >()
   private dragging = false
   private windowPositionsByDisplay: Record<number, { x: number; y: number }> = {}
   private windowPositionStrategy: string = 'remember' // 窗口呼出位置策略
@@ -51,6 +56,55 @@ export class WindowPlacement {
     // 拖动复用应用计算的尺寸，避免 Windows 下往复读写 DPI 舍入误差。
     this.layoutSize = { width: bounds.width, height: bounds.height }
     return bounds
+  }
+
+  /**
+   * 记录 Windows 宿主创建或定位成功后的实际回读，避免将 DPI 舍入结果当成新请求。
+   * @param window 本次布局的主窗口实例。
+   * @param requested 应用提交的完整 DIP 边界。
+   * @returns 无返回值。
+   */
+  public recordWindowsLayout(window: BrowserWindow, requested: Rectangle): void {
+    if (!platform.isWindows || window.isDestroyed()) return
+    const reported = window.getBounds()
+    // 向外取整每条边最多偏 1 DIP。换屏时系统可能另行调整窗口，不能把明显未落地的尺寸记为成功。
+    if (
+      Math.abs(reported.x - requested.x) > 1 ||
+      Math.abs(reported.y - requested.y) > 1 ||
+      Math.abs(reported.width - requested.width) > 2 ||
+      Math.abs(reported.height - requested.height) > 2
+    ) {
+      this.windowsLayouts.delete(window)
+      return
+    }
+    this.windowsLayouts.set(window, { requested, reported })
+  }
+
+  /**
+   * 仅在坐标仍与上次原生回读一致时复用请求值；系统单独移动某个轴时保留真实落点。
+   * @param window 当前主窗口实例。
+   * @param point 系统报告的当前位置。
+   * @returns 用于下次布局和位置记忆的 DIP 坐标。
+   */
+  private layoutPosition(window: BrowserWindow, point: Point): Point {
+    const last = this.windowsLayouts.get(window)
+    if (!last) return point
+    return {
+      x: point.x === last.reported.x ? last.requested.x : point.x,
+      y: point.y === last.reported.y ? last.requested.y : point.y
+    }
+  }
+
+  /**
+   * 一次性应用完整边界，写入失败时不覆盖上次成功的记录。
+   * @param window 需要调整的主窗口。
+   * @param bounds 包含稳定坐标与布局尺寸的目标边界。
+   * @returns 无返回值。
+   * @throws Electron 拒绝调整窗口时抛出原错误。
+   */
+  private applyBounds(window: BrowserWindow, bounds: Rectangle): void {
+    window.setBounds(bounds)
+    this.recordWindowsLayout(window, bounds)
   }
 
   /**
@@ -110,7 +164,11 @@ export class WindowPlacement {
    * @returns 无返回值。
    */
   public saveWindowPosition(displayId: number, x: number, y: number): void {
-    this.windowPositionsByDisplay[displayId] = { x, y }
+    // 应用定位也会收到延迟 move 通知，不把舍入后的坐标写回下一次唤出的记忆位置。
+    const window = this.getWindow()
+    this.windowPositionsByDisplay[displayId] = window
+      ? this.layoutPosition(window, { x, y })
+      : { x, y }
   }
 
   /**
@@ -178,7 +236,7 @@ export class WindowPlacement {
     if (!platform.isWindows && current.width === bounds.width && current.height === bounds.height) {
       window.setPosition(bounds.x, bounds.y, false)
     } else {
-      window.setBounds(bounds)
+      this.applyBounds(window, bounds)
     }
   }
 
@@ -202,15 +260,24 @@ export class WindowPlacement {
     const window = this.getWindow()
     if (!window || window.isDestroyed() || this.dragging) return
 
-    // 尺寸变化时只修正超出工作区的位置，避免原生坐标重复换算。
+    // 始终按真实边界选屏并重新约束工作区，不能因为请求高度相同而漏掉跨屏或任务栏变化。
     const current = window.getBounds()
     const area = screen.getDisplayMatching(current).workArea
-    const bounds = this.resolveBounds(area, current)
-    if (bounds.x !== current.x || bounds.y !== current.y) {
-      window.setBounds(bounds)
-    } else if (bounds.width !== current.width || bounds.height !== current.height) {
-      window.setBounds(this.layoutSize)
-    }
+    const position = this.layoutPosition(window, current)
+    const bounds = this.resolveBounds(area, position)
+    const moved = bounds.x !== position.x || bounds.y !== position.y
+
+    // 只对仍匹配上次回读的尺寸去除舍入误差，不能忽略真实的 1 DIP 高度变化。
+    const last = this.windowsLayouts.get(window)
+    const width =
+      last && current.width === last.reported.width ? last.requested.width : current.width
+    const height =
+      last && current.height === last.reported.height ? last.requested.height : current.height
+    if (!moved && bounds.width === width && bounds.height === height) return
+
+    // Windows 省略 x/y 时 Electron 会重新换算已取整的原点，反复调整会累计向左上偏移。
+    if (platform.isWindows || moved) this.applyBounds(window, bounds)
+    else window.setBounds(this.layoutSize)
   }
 
   /**
@@ -247,7 +314,7 @@ export class WindowPlacement {
 
     // 移动时使用布局请求的尺寸，不反复写回原生边界的 DPI 舍入误差。
     if (platform.isWindows || this.dragging) {
-      window.setBounds({ x, y, ...this.layoutSize })
+      this.applyBounds(window, { x, y, ...this.layoutSize })
     } else {
       window.setPosition(x, y, false)
     }

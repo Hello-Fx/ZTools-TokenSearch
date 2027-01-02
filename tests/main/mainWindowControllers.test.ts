@@ -6,7 +6,8 @@ import { BlurHidePolicy } from '../../src/main/managers/window/blurHidePolicy'
 import { MainWindowSleepController } from '../../src/main/managers/window/mainWindowSleepController'
 import { WindowPlacement } from '../../src/main/managers/window/windowPlacement'
 
-const { screen } = vi.hoisted(() => ({
+const { screen, platform } = vi.hoisted(() => ({
+  platform: { isWindows: false },
   screen: {
     getCursorScreenPoint: vi.fn(),
     getDisplayMatching: vi.fn(),
@@ -16,7 +17,7 @@ const { screen } = vi.hoisted(() => ({
 }))
 
 vi.mock('electron', () => ({ screen }))
-vi.mock('@electron-toolkit/utils', () => ({ is: {}, platform: {} }))
+vi.mock('@electron-toolkit/utils', () => ({ is: {}, platform }))
 vi.mock('../../src/main/utils/windowMaterial', () => ({}))
 vi.mock('../../src/main/api/shared/database', () => ({
   default: { dbGet: () => ({ mainWindowSleepEnabled: true, mainWindowSleepSeconds: 1 }) }
@@ -51,6 +52,7 @@ describe('主窗口控制器', () => {
   })
 
   afterEach(() => {
+    platform.isWindows = false
     vi.useRealTimers()
     vi.unstubAllEnvs()
     vi.clearAllMocks()
@@ -129,6 +131,121 @@ describe('主窗口控制器', () => {
       -200 + Math.floor((900 - WINDOW_DEFAULT_HEIGHT) / 2),
       false
     )
+  })
+
+  it('Windows 非整数 DPI 下连续搜索、收起和再次唤出使用同一个布局原点', () => {
+    platform.isWindows = true
+    const scale = 2.094
+    const display = { id: 1, scaleFactor: scale, workArea: { x: 0, y: 0, width: 917, height: 880 } }
+    screen.getDisplayNearestPoint.mockReturnValue(display)
+    screen.getDisplayMatching.mockReturnValue(display)
+    let reported = { x: 0, y: 0, width: 800, height: 58 }
+    const getBounds = vi.fn(() => ({ ...reported }))
+    // 模拟实测的 DIP → 物理像素 → DIP 往返，省略坐标会再次换算已向下取整的原点。
+    const setBounds = vi.fn((patch: Partial<Electron.Rectangle>) => {
+      const next = { ...reported, ...patch }
+      const left = Math.floor(next.x * scale)
+      const top = Math.floor(next.y * scale)
+      const x = Math.floor(left / scale)
+      const y = Math.floor(top / scale)
+      reported = {
+        x,
+        y,
+        width: Math.ceil((left + Math.ceil(next.width * scale)) / scale) - x,
+        height: Math.ceil((top + Math.ceil(next.height * scale)) / scale) - y
+      }
+    })
+    const win = { getBounds, setBounds, isDestroyed: () => false } as unknown as BrowserWindow
+    const placement = new WindowPlacement(() => win)
+    placement.getInitialBounds(58)
+    placement.moveWindowToCursor()
+    const origin = { x: 58, y: 140 }
+    expect(reported.x).toBe(57)
+    setBounds.mockClear()
+
+    // 38 次搜索只改变两次高度；真实的一 DIP 高度变化仍然必须下发。
+    placement.resizeMainWindow(321)
+    for (let i = 0; i < 37; i++) placement.resizeMainWindow(191)
+    expect(setBounds.mock.calls.map(([bounds]) => bounds)).toEqual([
+      { ...origin, width: 800, height: 321 },
+      { ...origin, width: 800, height: 191 }
+    ])
+    placement.resizeMainWindow(192)
+    expect(setBounds).toHaveBeenLastCalledWith({ ...origin, width: 800, height: 192 })
+    placement.resizeMainWindow(58)
+    placement.saveWindowPosition(display.id, reported.x, reported.y)
+    placement.moveWindowToCursor()
+    expect(setBounds).toHaveBeenLastCalledWith({ ...origin, width: 800, height: 58 })
+  })
+
+  it('Windows 换屏时未落地的尺寸不能当作舍入误差跳过', () => {
+    platform.isWindows = true
+    const requested = { x: 100, y: 80, width: 800, height: 320 }
+    screen.getDisplayMatching.mockReturnValue({
+      workArea: { x: 0, y: 0, width: 1600, height: 960 }
+    })
+    const getBounds = vi.fn(() => ({ ...requested, width: 640, height: 256 }))
+    const setBounds = vi.fn()
+    const win = { getBounds, setBounds, isDestroyed: () => false } as unknown as BrowserWindow
+    const placement = new WindowPlacement(() => win)
+    // 模拟系统未应用第一次请求，第二次才返回正确尺寸；之后同尺寸应去重。
+    placement.resizeMainWindow(320)
+    setBounds.mockImplementationOnce(() => getBounds.mockReturnValue(requested))
+    placement.resizeMainWindow(320)
+    placement.resizeMainWindow(320)
+    expect(setBounds).toHaveBeenCalledTimes(2)
+    expect(setBounds).toHaveBeenLastCalledWith(requested)
+  })
+
+  it('Windows 拖动、外部移动、工作区缩小和宿主重建不复用旧位置或尺寸', () => {
+    platform.isWindows = true
+    const area = { x: 0, y: 0, width: 1600, height: 960 }
+    screen.getDisplayMatching.mockReturnValue({ id: 1, workArea: area })
+    const upper = {
+      id: 2,
+      scaleFactor: 1.75,
+      workArea: { x: -1280, y: -200, width: 1280, height: 800 }
+    }
+    const getBounds = vi.fn(() => ({ x: 201, y: 120, width: 800, height: 58 }))
+    const setBounds = vi.fn((bounds: Electron.Rectangle) => {
+      getBounds.mockReturnValue({
+        x: bounds.x - 1,
+        y: bounds.y - 1,
+        width: bounds.width + 2,
+        height: bounds.height + 1
+      })
+    })
+    let win = { getBounds, setBounds, isDestroyed: () => false } as unknown as BrowserWindow
+    const placement = new WindowPlacement(() => win)
+    placement.resizeMainWindow(260)
+    placement.setSizeLock(true)
+    screen.getDisplayMatching.mockReturnValue(upper)
+    placement.applyMainWindowPosition(-1200, 60)
+    placement.resizeMainWindow(310)
+    expect(setBounds).toHaveBeenLastCalledWith({ x: -1200, y: 60, width: 800, height: 260 })
+    placement.setSizeLock(false)
+    expect(setBounds).toHaveBeenLastCalledWith({ x: -1200, y: 60, width: 800, height: 310 })
+
+    // 只有水平方向受外部移动影响，垂直方向不能跟着舍入误差移动。
+    getBounds.mockReturnValue({ x: -1000, y: 59, width: 802, height: 311 })
+    placement.resizeMainWindow(315)
+    expect(setBounds).toHaveBeenLastCalledWith({ x: -1000, y: 60, width: 800, height: 315 })
+    upper.workArea.height = 400
+    placement.fitCurrentDisplay()
+    expect(setBounds).toHaveBeenLastCalledWith({ x: -1000, y: -115, width: 800, height: 315 })
+    setBounds.mockClear()
+    placement.fitCurrentDisplay()
+    expect(setBounds).not.toHaveBeenCalled()
+
+    // 同样的回读值在新宿主上不能当作旧窗口已应用的布局。
+    win = { getBounds, setBounds, isDestroyed: () => false } as unknown as BrowserWindow
+    placement.resizeMainWindow(315)
+    expect(setBounds).toHaveBeenCalledExactlyOnceWith({
+      x: -1001,
+      y: -116,
+      width: 800,
+      height: 315
+    })
   })
 
   it('按窗口最大相交屏幕限制尺寸，跨屏拖动无舍入累积且松手恢复原请求高度', () => {

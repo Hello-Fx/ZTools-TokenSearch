@@ -9,26 +9,97 @@ const projectRoot = path.resolve(__dirname, '../..')
 const settingsUrl = 'http://127.0.0.1:15177'
 const extraHeight = 40
 
+/**
+ * 在独立的新旧数据目录中启动源码宿主，缩放参数仅影响本次 Electron 进程。
+ * @param dataRoot 当前测试的临时数据目录。
+ * @param flags 传给 Electron 的显示参数。
+ * @returns 启动后的测试实例。
+ * @throws 创建隔离目录或启动 Electron 失败时抛出原错误。
+ */
+async function launchHost(dataRoot: string, flags: string[] = []): Promise<ElectronApplication> {
+  const legacyRoot = path.join(dataRoot, 'legacy')
+  await fs.mkdir(legacyRoot)
+  return electron.launch({
+    args: [...flags, projectRoot],
+    cwd: projectRoot,
+    env: {
+      ...process.env,
+      ZTOOLS_E2E: '1',
+      ZTOOLS_DATA_ROOT: dataRoot,
+      ZTOOLS_LEGACY_USER_DATA_PATH: legacyRoot,
+      ZTOOLS_SETTING_DEV_SERVER_URL: settingsUrl
+    }
+  })
+}
+
+test('Windows 非整数缩放下连续输入、清空和拖动后调整高度不漂移', async () => {
+  test.skip(process.platform !== 'win32', '仅验证 Windows DPI 舍入')
+  const dataRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-search-dpi-'))
+  let instance: ElectronApplication | undefined
+  try {
+    const app = await launchHost(dataRoot, ['--force-device-scale-factor=2.094'])
+    instance = app
+    const page = await app.firstWindow()
+    const host = await app.browserWindow(page)
+    const input = page.locator('.search-input')
+    await expect(input).toBeVisible()
+    const display = await app.evaluate(
+      ({ screen }, win) => screen.getDisplayMatching(win.getBounds()),
+      host
+    )
+    expect(display.scaleFactor).toBeCloseTo(2.094, 3)
+    test.skip(display.workArea.width < WINDOW_WIDTH + 40, '当前屏幕缩放后没有足够空间观察横向漂移')
+
+    // 在工作区顶部留出左右余量，避免贴边约束掩盖每次约 1 DIP 的移动。
+    await page.evaluate(({ x, y }) => {
+      window.ztools.setWindowSizeLock(true)
+      window.ztools.setWindowPosition(x + 37, y)
+      window.ztools.setWindowSizeLock(false)
+    }, display.workArea)
+    const start = await page.evaluate(() => window.ztools.getWindowPosition())
+    expect(start.x).toBeGreaterThan(display.workArea.x + 30)
+    const before = await host.evaluate((win) => win.getBounds())
+    await input.pressSequentially('d'.repeat(38), { delay: 100 })
+    await expect(input).toHaveValue('d'.repeat(38))
+    await expect
+      .poll(() => host.evaluate((win) => win.getBounds().height))
+      .toBeGreaterThan(before.height)
+    expect(await page.evaluate(() => window.ztools.getWindowPosition())).toEqual(start)
+    await input.fill('')
+    await expect.poll(() => host.evaluate((win) => win.getBounds())).toEqual(before)
+
+    // 通过主窗口 IPC 模拟新的用户落点，重复展开和收起仍必须留在新位置。
+    const moved = await page.evaluate(async ({ x, y }) => {
+      window.ztools.setWindowSizeLock(true)
+      window.ztools.setWindowPosition(x + 13, y + 23)
+      window.ztools.setWindowSizeLock(false)
+      return window.ztools.getWindowPosition()
+    }, display.workArea)
+    expect(moved.x).toBeLessThan(start.x)
+    expect(moved.y).toBeGreaterThan(start.y)
+    for (const height of [170, 170, 210, 120, 120]) {
+      const position = await page.evaluate(async (h) => {
+        window.ztools.resizeWindow(h)
+        return window.ztools.getWindowPosition()
+      }, height)
+      expect(position).toEqual(moved)
+      expect(
+        Math.abs((await host.evaluate((win) => win.getBounds().height)) - height)
+      ).toBeLessThanOrEqual(2)
+    }
+  } finally {
+    await instance?.close()
+    await fs.rm(dataRoot, { recursive: true, force: true })
+  }
+})
+
 test('Windows 混合缩放下主窗和设置视图随拖动换屏限高并恢复', async () => {
   test.skip(process.platform !== 'win32', '仅验证 Windows 跨屏 DPI 切换')
   const dataRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-multi-display-'))
-  const legacyRoot = path.join(dataRoot, 'legacy')
   let instance: ElectronApplication | undefined
 
   try {
-    // 只让源码实例访问测试专用的新旧数据目录。
-    await fs.mkdir(legacyRoot)
-    const app = await electron.launch({
-      args: [projectRoot],
-      cwd: projectRoot,
-      env: {
-        ...process.env,
-        ZTOOLS_E2E: '1',
-        ZTOOLS_DATA_ROOT: dataRoot,
-        ZTOOLS_LEGACY_USER_DATA_PATH: legacyRoot,
-        ZTOOLS_SETTING_DEV_SERVER_URL: settingsUrl
-      }
-    })
+    const app = await launchHost(dataRoot)
     instance = app
     const page = await app.firstWindow()
     const host = await app.browserWindow(page)
